@@ -84,7 +84,7 @@ siblings as zero adapters. A shared expert's `up_proj` needs `gate_proj` selecte
 
 #### Muse Glimmer 1.5
 
-The BF16 decoder uses the [Glimmer 1.5 Bridge revision](https://github.com/b8zhong/Megatron-Bridge/tree/7ec93daf3a741398b2b74901e3bfab01bd210b44)
+The BF16 decoder uses the [Glimmer 1.5 Bridge revision](https://github.com/bzhng-development/Megatron-Bridge/tree/7ec93daf3a741398b2b74901e3bfab01bd210b44)
 and its matching Megatron-LM submodule. The Bridge version in the default image
 lacks the absolute final RMSNorm gain used by this checkpoint.
 
@@ -93,8 +93,13 @@ with `--megatron-to-hf-mode raw`. Point `--hf-checkpoint` and `--ref-load` to th
 BF16 checkpoint. For packed THD batches select `--transformer-impl transformer_engine`.
 Leave witness tracking and the fused LM head disabled for this hybrid model.
 The native adapter keeps the vision tower and output head frozen. The `attn`
-group includes the attention gate. Select `q_proj,k_proj,v_proj,o_proj` for
-a four-projection adapter. The `mlp` group has a separate gate.
+group includes the attention gate. The `mlp` group has a separate gate.
+For a four-projection adapter, scope the targets to the decoder so they
+exclude the frozen vision layers.
+
+```bash
+--target-modules 'model.language_model.layers.*.self_attn.q_proj,model.language_model.layers.*.self_attn.k_proj,model.language_model.layers.*.self_attn.v_proj,model.language_model.layers.*.self_attn.o_proj'
+```
 
 ## Validated models and recipes
 
