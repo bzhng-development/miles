@@ -37,6 +37,7 @@ class TrainConfig(BaseConfig):
         ),
     ] = "te"
     true_on_policy_mode: A[bool, Arg(help="Whether to enable true-on-policy mode.")] = False
+    true_on_policy_fp32_logprobs: bool = False
     train_env_vars: A[
         Any,
         Arg(

@@ -31,6 +31,7 @@ def _args(log_probs_chunk_size: int = -1) -> Namespace:
         train_backend="fsdp",
         backend=Namespace(bf16=False, fp16=False),
         true_on_policy_mode=True,
+        true_on_policy_fp32_logprobs=False,
         log_probs_chunk_size=log_probs_chunk_size,
         use_sampling_support_replay=False,
         rollout_temperature=1.0,

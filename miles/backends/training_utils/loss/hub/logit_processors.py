@@ -120,12 +120,19 @@ def _iter_response_chunks(
     )
 
     if args.true_on_policy_mode:
-        if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
-            logits = logits.div(args.rollout_temperature)
-        if args.backend.bf16:
-            logits = logits.to(torch.bfloat16)
-        elif args.backend.fp16:
-            logits = logits.to(torch.float16)
+        temperature = args.rollout_temperature
+        if args.true_on_policy_fp32_logprobs:
+            logits = logits.float()
+        if logits.size(-1) > 1 and temperature > 0 and temperature != 1.0:
+            # SGLang divides by a device tensor. Scalar division can round a reciprocal first.
+            if args.true_on_policy_fp32_logprobs:
+                temperature = logits.new_full((), temperature)
+            logits = logits.div(temperature)
+        if not args.true_on_policy_fp32_logprobs:
+            if args.backend.bf16:
+                logits = logits.to(torch.bfloat16)
+            elif args.backend.fp16:
+                logits = logits.to(torch.float16)
 
     if get_parallel_state().cp.size == 1 and args.qkv_format == "thd":
         layout = list(layout)

@@ -157,6 +157,7 @@ def test_get_log_probs_and_entropy_applies_per_response_sampling_support(monkeyp
         qkv_format="thd",
         rollout_temperature=1.0,
         true_on_policy_mode=True,
+        true_on_policy_fp32_logprobs=False,
         log_probs_chunk_size=-1,
         allgather_cp=False,
         train_backend="megatron",

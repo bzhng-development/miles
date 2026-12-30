@@ -508,6 +508,15 @@ def parse_args_and_get_parser(
     _check_tpu_sync_speculation(args, sglang=sglang)
     validate_score_centering_args(args, sglang=sglang)
     args.require_prefill_weight_versions = _resolve_require_prefill_weight_versions(args, sglang=sglang)
+    args.true_on_policy_fp32_logprobs = "rl_on_policy_fp32_logprobs" in sglang.base_args and sglang.actor_value(
+        "rl_on_policy_fp32_logprobs"
+    )
+    if args.true_on_policy_fp32_logprobs and (
+        not args.true_on_policy_mode
+        or backend != "megatron"
+        or sglang.actor_value("rl_on_policy_target") != "megatron"
+    ):
+        raise ValueError("FP32 on-policy log probabilities require Megatron on both the trainer and rollout engine")
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
