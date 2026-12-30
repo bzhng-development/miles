@@ -56,6 +56,9 @@ def muse_glimmer_model_provider(pre_process=True, post_process=True, vp_stage=No
     config.transformer.apply_rope_fusion = args.backend.apply_rope_fusion
     config.transformer.masked_softmax_fusion = args.backend.masked_softmax_fusion
     config.transformer.attention_softmax_in_fp32 = True
+    config.transformer.flash_attention_version = args.backend.flash_attention_version
+    config.transformer.batch_invariant_mode = args.backend.batch_invariant_mode
+    config.transformer.batch_invariant_backend = args.backend.batch_invariant_backend
     config.finalize()
     builder = config.get_builder_cls()(config)
     model = builder.build_model(
