@@ -1,49 +1,62 @@
-# Muse Glimmer 1.5 training in Miles: BF16, NVFP4 and MXFP8
+# Muse Glimmer 1.5 on Miles: BF16, NVFP4 and MXFP8
 
-Train the BF16 checkpoint `meta-models/Muse-Glimmer-1.5-30B` with Megatron and score every sampled token with zero KL against the SGLang rollout. The weights and gradients stay in BF16. With `install_precision` the forward pass quantizes them the way the rollout engine does at load. There is no PR or issue for this work yet.
+RL training of `meta-models/Muse-Glimmer-1.5-30B` on Megatron with zero KL against the SGLang rollout. Weights and gradients stay in BF16. For `nvfp4` and `mxfp8`, `install_precision` replaces the forward of each quantized layer with the rollout's arithmetic. There is no PR or issue for this work yet.
 
-**Status, 31 December 2026:** moved to the 31 December nightly image. The commands below are being rerun on it.
+**Status, 31 December 2026:** the setup steps below ran from scratch in a clean container on the 31 December nightly. The GPU commands are queued on the same image.
 
-**Pipeline:** SGLang samples and returns FP32 log probabilities → Miles replays the same tokens → scores match exactly → backward and optimizer in BF16/FP32 → the updated BF16 weights go back to SGLang, which quantizes them again.
+**Pipeline:** SGLang rollout with FP32 log-probabilities → packed replay in Miles → KL check → loss, backward and optimizer step → BF16 weight sync → SGLang repacks to NVFP4 or MXFP8.
 
-The serving recipe, speed and accuracy results are in the [SGLang branch](https://github.com/bzhng-development/sglang/blob/glimmer/zero-kl-work/MUSE_GLIMMER_1_5.md). This file covers the trainer.
+Serving recipes, speed and accuracy are in the [SGLang branch](https://github.com/bzhng-development/sglang/blob/glimmer/zero-kl-work/MUSE_GLIMMER_1_5.md). This file covers the trainer.
+
+## Quantized forward
+
+W4A16 means NVFP4 weights with BF16 activations. The layer formats of each recipe are listed in the SGLang file.
+
+| Format | Used by | Scaling | Batch-invariant GEMM |
+| --- | --- | --- | --- |
+| NVFP4 (W4A4) | `nvfp4` text MLP | FP32 global scale per weight tensor and per activation token, E4M3 block scale per 16 elements | FlashInfer `mm_fp4` with per-token `alpha` |
+| W4A16 | `nvfp4` text attention, embedding, LM head, vision `fc1` | Same weight scaling, weights dequantized to BF16 | FlashInfer `mm_bf16`. The embedding is a lookup |
+| MXFP8 | All `mxfp8` layers, other `nvfp4` vision layers | E8M0 scale per 32 elements | FlashInfer `mm_mxfp8` with FP32 output. The bias is added before the only rounding to BF16 |
+
+- **Packing:** the current BF16 weights are packed in every forward, so there is no second weight copy to keep in sync.
+- **Gradients:** straight-through estimator. The backward GEMMs use the dequantized activations and weights from the forward.
 
 ## Results
 
-All runs used B300 SXM6 GPUs in one host.
+One host with B300 SXM6 GPUs. Measured on the previous nightly with FlashInfer 0.7.7. Reruns on the image in section 1 are queued.
 
 ### KL against the rollout
 
-FP32 log-probabilities over the full 202,048-token vocabulary are compared bit for bit. Identical bits give a KL divergence of exactly 0.
+The trainer replays the sampled tokens. Its FP32 log-probabilities over the full 202,048-token vocabulary are compared with the rollout bit for bit. Identical bits give a KL divergence of exactly 0.
 
-| Check | BF16 | `nvfp4` | `mxfp8` |
+| Check | `bf16` | `nvfp4` | `mxfp8` |
 | --- | --- | --- | --- |
 | Text and image prompts, separate and packed, 1 GPU | KL 0 | KL 0 with the previous kernels, 36 positions. Rerun queued | KL 0, 36 positions |
-| Same prompts scored by the BF16 trainer (control) | | Max KL 0.0946 | Max KL 0.0086 |
-| One backward pass | Finite gradients | Finite gradients for every trainable weight | Finite gradients for every trainable weight |
-| 132 sampled training actions, 1/2/4/8 GPUs | KL 0, 264 positions each | Not supported yet | Not supported yet |
-| Decoder LoRA training | Yes | Not supported yet | Not supported yet |
+| BF16 trainer on the same rollout (control) | | Max KL 0.0946 | Max KL 0.0086 |
+| 132 sampled actions at TP 1, 2, 4 and 8 | KL 0, 264 positions per TP | Not supported | Not supported |
+| Backward pass | Finite gradients | Finite gradients for every trainable weight | Finite gradients for every trainable weight |
+| Decoder LoRA | Supported | Not supported | Not supported |
 
-The NVFP4 and MXFP8 matrix multiplies call the same FlashInfer kernels as SGLang, so this check covers packing, scales and model code but does not test those kernels independently.
+SGLang and Miles call the same FlashInfer GEMMs. A KL of 0 therefore validates packing, scales and model code, but it is not an independent check of the GEMMs.
 
-### BF16 step time on one GPU
+### BF16 step time
 
-Three seeds and 21 timed updates per row. Each update samples 32 one-token actions from four screens and trains a rank-32 adapter. `Native` uses ordinary SGLang and Miles kernels, and its scores differ between rollout and trainer.
+One GPU, rank-32 LoRA, three seeds with 21 timed updates in total. Each update samples 32 actions with about 524 input tokens and 1 output token each. `Default` uses the stock kernels on both sides. `Batch invariant` uses the kernels of this branch.
 
-| Path | Rollout, s | Train, s | Weight sync, s | Step, s | Step throughput | Peak GiB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Native | 1.222 | 2.887 | 0.086 | 4.195 | 100% | 160.1 |
-| Bit exact | 1.297 | 2.882 | 0.088 | 4.267 | 98.3% | 159.6 |
+| Kernels | Rollout, s | Train, s | Weight sync, s | Step, s | Step throughput | Peak memory, GiB | Actions with a log-probability mismatch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 1.222 | 2.887 | 0.086 | 4.195 | 100% | 160.1 | 1,056 of 1,056 |
+| Batch invariant | 1.297 | 2.882 | 0.088 | 4.267 | 98.3% | 159.6 | 0 of 1,056 |
 
-Rollout alone reached 94.2% of native. Weight sync took 2.1% of the step. All 1,056 sampled log probabilities matched in the bit-exact path and none matched in the native path.
+Rollout throughput alone is 94.2% of default. These are short prompts, so the split between rollout and training will differ for long contexts.
 
-### BF16 learning checks
+### BF16 training checks
 
-- Ten updates run straight through matched five updates, a restart and five more, for LoRA and for full-weight training. Weights and optimizer state were identical.
-- Over 100 updates on two repeated browser tasks, successes per ten updates rose from 21 to 135 of 160 with frozen vision and from 18 to 134 of 160 with trainable vision.
-- On 128 held-out rule tasks the starting model solved 0, the frozen-vision run 2 and the trainable-vision run 3. The runs show that training works. They do not show general improvement.
+- **Resume:** ten updates in one run match five updates, a restart and five more. Weights and optimizer state are bit-identical, for LoRA and for full-weight training.
+- **Learning:** over 100 updates on two repeated browser tasks, successes per ten updates rose from 21 to 135 of 160 with frozen vision and from 18 to 134 of 160 with trainable vision.
+- **Generalization:** not shown. On 128 held-out rule tasks the base model solved 0, the frozen-vision run 2 and the trainable-vision run 3.
 
-The browser tasks and their training loop are not part of this branch. No training run has used NVFP4 or MXFP8 yet.
+The browser tasks and their training loop are not part of this branch. No training run has used `nvfp4` or `mxfp8` yet.
 
 ## 1. Environment
 
@@ -87,15 +100,18 @@ git -C "$REPRO/bridge" submodule update --init --depth 1 3rdparty/Megatron-LM
 uv pip install --python "$P" --target "$REPRO/deps" --no-deps transformers==5.23.0
 (cd "$REPRO/flashinfer" && FLASHINFER_BUILD_NO_PIP=1 \
   uv pip install --python "$P" --no-deps --no-build-isolation .)
-# Precompiled kernels must match the fork's version to be used.
+# The image ships FlashInfer 0.7.7. Its precompiled kernels must match the fork's version to be used.
+uv pip uninstall --python "$P" flashinfer-cubin flashinfer-jit-cache flashinfer-jit-cache-sm{80,89,90a,100a,103a,107a,120f}
 uv pip install --python "$P" --no-deps --index-url https://flashinfer.ai/whl flashinfer-cubin==0.7.8.post1
 uv pip install --python "$P" --no-deps --index-url https://flashinfer.ai/whl/cu134 \
   flashinfer-jit-cache==0.7.8.post1+cu134 flashinfer-jit-cache-sm103a==0.7.8.post1+cu134
 ```
 
-## 3. Compare the trainer with a saved rollout
+## 3. Check KL against a rollout
 
-First run the SGLang recipe with one GPU. Its check writes `rollout-$RECIPE.json`. Stop the server before starting the trainer on the same GPU.
+Run the SGLang recipe with `TP=1` and the same `RECIPE` first. Its batch-invariance check writes `rollout-$RECIPE.json`. Stop the server before starting the trainer on the same GPU.
+
+The script packs two requests per batch, replays the sampled tokens and compares the FP32 log-probability of each one. `RECIPE` is `bf16`, `nvfp4` or `mxfp8`.
 
 ```bash score
 export MODEL=${MODEL:-$REPRO/model} RECIPE=${RECIPE:-nvfp4}
@@ -187,14 +203,14 @@ PY
 "$P" -m torch.distributed.run --standalone --nproc_per_node=1 "$REPRO/score.py"
 ```
 
-Expected output is `0 of 256 log probabilities differ` for each recipe. To confirm that the check can fail, score the NVFP4 rollout with the BF16 trainer:
+Expected output is `0 of 256 log probabilities differ` for each recipe. As a control, score the NVFP4 rollout with the BF16 trainer:
 
 ```bash negative
 RECIPE=bf16 ROLLOUT="$REPRO/rollout-nvfp4.json" \
   "$P" -m torch.distributed.run --standalone --nproc_per_node=1 "$REPRO/score.py"
 ```
 
-This should report differences.
+This must report mismatches.
 
 ## 4. Unit tests
 
@@ -205,11 +221,11 @@ cd "$REPRO/miles"
   tests/fast/backends/training_utils/test_true_on_policy_data_log_dtype.py
 ```
 
-20 tests passed, without using a GPU.
+20 tests pass on CPU.
 
-## 5. Training flags
+## 5. Launch flags for BF16 training
 
-BF16 training takes these flags on top of a normal Miles launch. See `docs/advanced/lora.md` for the LoRA targets.
+Add these to a normal Miles launch. LoRA targets are described in `docs/advanced/lora.md`.
 
 ```bash
 --custom-model-provider-path miles_plugins.models.muse_glimmer.provider.muse_glimmer_model_provider \
@@ -217,11 +233,12 @@ BF16 training takes these flags on top of a normal Miles launch. See `docs/advan
 --sglang-rl-on-policy-target megatron --sglang-rl-on-policy-fp32-logprobs
 ```
 
-`--hf-checkpoint` and `--ref-load` both point to the BF16 checkpoint. The timings above came from a smaller loop that calls the same Miles model, loss and weight-transfer code. A full `train.py` run with these flags is untested.
+`--hf-checkpoint` and `--ref-load` both point to the BF16 checkpoint. A full `train.py` run with these flags is untested. The step times above come from a smaller loop that calls the same Miles model, loss and weight-sync code.
 
 ## Limits
 
-- NVFP4 and MXFP8 training runs on one GPU without LoRA. `install_precision` raises an error otherwise, and Miles has no command-line flag for it yet.
-- An NVFP4 or MXFP8 optimizer step followed by a weight sync to SGLang is untested.
+- `nvfp4` and `mxfp8` run at TP 1 without LoRA. `install_precision` raises an error otherwise, and Miles has no command-line flag for it yet.
+- An optimizer step followed by a weight sync to SGLang is untested for `nvfp4` and `mxfp8`.
+- The trainer has no FP8 KV forward, so it only matches rollouts with a BF16 KV cache.
 - One host only.
-- Megatron-Bridge is archived. The same fixes for Megatron-LM are on its [own branch](https://github.com/bzhng-development/Megatron-LM/tree/glimmer/zero-kl-work), for when Miles moves to a newer Megatron-LM.
+- Megatron-Bridge is archived. The same model fixes for Megatron-LM are on its [own branch](https://github.com/bzhng-development/Megatron-LM/tree/glimmer/zero-kl-work), for when Miles moves to a newer Megatron-LM.
