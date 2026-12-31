@@ -119,6 +119,12 @@ def _mxfp8_unpack(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return (codes.float().reshape(m, k // 32, 32) * blocks[..., None]).reshape(m, k).bfloat16()
 
 
+def _interleave(scales: torch.Tensor) -> torch.Tensor:
+    from flashinfer import block_scale_interleave
+
+    return block_scale_interleave(scales.view(torch.uint8).contiguous())
+
+
 class _ScaledLinear(torch.autograd.Function):
     """Rollout projection arithmetic with straight-through BF16 gradients.
 
@@ -128,28 +134,35 @@ class _ScaledLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, bias, kind, peak):
-        from sglang.kernels.ops.gemm.glimmer_scaled_mm import glimmer_scaled_mm
+        import flashinfer
 
         flat = x.reshape(-1, x.size(-1)).contiguous()
         weight = weight.contiguous()
-        needs_grad = any(ctx.needs_input_grad[:3])
         if kind == "mx":
             w, ws = _mxfp8_pack(weight)
             a, xs = _mxfp8_pack(flat)
-            out = glimmer_scaled_mm(a, w, ws, kind="mx", xs=xs, bias=bias)
-            if needs_grad:
-                ctx.save_for_backward(_mxfp8_unpack(a, xs), _mxfp8_unpack(w, ws))
+            xq, wq = _mxfp8_unpack(a, xs), _mxfp8_unpack(w, ws)
+            out = flashinfer.mm_mxfp8(
+                a, w.t(), _interleave(xs), _interleave(ws), out_dtype=torch.float32, batch_invariant=True
+            )
+            # The bias joins the FP32 sum before the only rounding.
+            out = (out if bias is None else out + bias).to(x.dtype)
         else:
             w, ws, wi = nvfp4_pack(weight, mode="weight", scale=peak)
+            wq = nvfp4_unpack(w, ws, wi)
             if kind == "nv":
+                if bias is not None:
+                    raise ValueError("NVFP4 text projections have no bias")
                 a, xs, xi = nvfp4_pack(flat, mode="online")
-                out = glimmer_scaled_mm(a, w, ws, kind="nv", wi=wi, xs=xs, xi=xi, bias=bias)
-                if needs_grad:
-                    ctx.save_for_backward(nvfp4_unpack(a, xs, xi), nvfp4_unpack(w, ws, wi))
+                xq = nvfp4_unpack(a, xs, xi)
+                out = flashinfer.mm_fp4(
+                    a, w.t(), _interleave(xs), _interleave(ws), alpha=xi * wi, out_dtype=x.dtype, batch_invariant=True
+                )
             else:
-                out = glimmer_scaled_mm(flat, w, ws, kind="w4a16", wi=wi, bias=bias)
-                if needs_grad:
-                    ctx.save_for_backward(flat, nvfp4_unpack(w, ws, wi))
+                xq = flat
+                out = flashinfer.mm_bf16(flat, wq.t(), bias=bias, backend="auto", batch_invariant=True)
+        if any(ctx.needs_input_grad[:3]):
+            ctx.save_for_backward(xq, wq)
         ctx.has_bias = bias is not None
         ctx.shape = x.shape
         return out.view(*x.shape[:-1], out.size(-1))
