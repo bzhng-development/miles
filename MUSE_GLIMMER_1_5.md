@@ -1,8 +1,8 @@
-# Muse Glimmer 1.5 training in Miles: BF16, online NVFP4 and online MXFP8
+# Muse Glimmer 1.5 training in Miles: BF16, NVFP4 and MXFP8
 
-Train the BF16 checkpoint `meta-models/Muse-Glimmer-1.5-30B` with Megatron and score every sampled token with the same bits as the SGLang rollout. The weights and gradients stay in BF16. With `install_online_precision` the forward pass quantizes them the way the rollout engine does at load. There is no PR or issue for this work yet.
+Train the BF16 checkpoint `meta-models/Muse-Glimmer-1.5-30B` with Megatron and score every sampled token with zero KL against the SGLang rollout. The weights and gradients stay in BF16. With `install_precision` the forward pass quantizes them the way the rollout engine does at load. There is no PR or issue for this work yet.
 
-**Status, 31 December 2026:** the installation steps below were run from scratch in a clean container. The GPU commands are written from the verified test setup, and a run of the exact text is queued.
+**Status, 31 December 2026:** moved to the 31 December nightly image. The commands below are being rerun on it.
 
 **Pipeline:** SGLang samples and returns FP32 log probabilities → Miles replays the same tokens → scores match exactly → backward and optimizer in BF16/FP32 → the updated BF16 weights go back to SGLang, which quantizes them again.
 
@@ -12,14 +12,16 @@ The serving recipe, speed and accuracy results are in the [SGLang branch](https:
 
 All runs used B300 SXM6 GPUs in one host.
 
-### Agreement with the rollout
+### KL against the rollout
 
-| Check | BF16 | `online` NVFP4 | `mxfp8` |
+FP32 log-probabilities over the full 202,048-token vocabulary are compared bit for bit. Identical bits give a KL divergence of exactly 0.
+
+| Check | BF16 | `nvfp4` | `mxfp8` |
 | --- | --- | --- | --- |
-| Text and image prompts, separate and packed, 1 GPU | 0 differences | 0 differences with the previous kernels, rerun on this commit queued in 7,273,728 scores | 0 differences in 7,273,728 scores |
-| Same prompts scored by the BF16 trainer | | Differs, largest KL 0.0946 | Differs, largest KL 0.0086 |
+| Text and image prompts, separate and packed, 1 GPU | KL 0 | KL 0 with the previous kernels, 36 positions. Rerun queued | KL 0, 36 positions |
+| Same prompts scored by the BF16 trainer (control) | | Max KL 0.0946 | Max KL 0.0086 |
 | One backward pass | Finite gradients | Finite gradients for every trainable weight | Finite gradients for every trainable weight |
-| 132 sampled training actions, 1/2/4/8 GPUs | 0 differences in 53,340,672 scores each | Not supported yet | Not supported yet |
+| 132 sampled training actions, 1/2/4/8 GPUs | KL 0, 264 positions each | Not supported yet | Not supported yet |
 | Decoder LoRA training | Yes | Not supported yet | Not supported yet |
 
 The NVFP4 and MXFP8 matrix multiplies call the same FlashInfer kernels as SGLang, so this check covers packing, scales and model code but does not test those kernels independently.
@@ -47,13 +49,13 @@ The browser tasks and their training loop are not part of this branch. No traini
 
 | Component | Version |
 | --- | --- |
-| Docker image | `radixark/miles:dev` |
-| Image digest | `sha256:7326cfb11559ab62ee79cd66cf8a3ddfaa022b824c885a91902e181937ca518d` |
-| Miles | `53c22ad66b91d893d4184af1625664dc95aa8a7f` |
+| Docker image | `radixark/miles:dev-202612311231` |
+| Image digest | `sha256:c6039da3211f20743ac41834b31a2b37050011749c0076daaf46acc6dc37e828` |
+| Miles | `5d16965903a824595dad0d0c460d5441ebe190ad` |
 | Megatron-Bridge | `7ec93daf3a741398b2b74901e3bfab01bd210b44` |
 | Megatron-LM | `935fd60fc6234ab98c92437e20f91296e3be5e6a`, the Bridge submodule |
-| SGLang | `2693dc4bbd1241500262e2c0b9ec01db7d413ae9` |
-| FlashInfer | `76d873c2f2f6e528a11679c5a1914b0a655d8a86`, based on v0.7.7 |
+| SGLang | `99d5fd69768f77c6731b1b488c4d0382b3412319` |
+| FlashInfer | `733c30240b630fc63d6d0beaca2eb9250a14863b`, based on v0.7.8.post1 |
 | Transformer Engine / Transformers | 2.22.0 / 5.23.0 |
 | Runtime | Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4 |
 | Checkpoint revision | `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` |
@@ -62,7 +64,7 @@ Run on the host, in the directory that holds `glimmer-repro` from the SGLang rec
 
 ```bash
 export REPRO_HOST="$PWD/glimmer-repro"
-export IMAGE='radixark/miles@sha256:7326cfb11559ab62ee79cd66cf8a3ddfaa022b824c885a91902e181937ca518d'
+export IMAGE='radixark/miles@sha256:c6039da3211f20743ac41834b31a2b37050011749c0076daaf46acc6dc37e828'
 docker run --name glimmer-train --gpus all --ipc=host --network host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -v "$REPRO_HOST:/repro" -w /repro -it --entrypoint bash "$IMAGE"
@@ -77,14 +79,18 @@ set -euo pipefail
 export REPRO=/repro
 export P=/opt/sglang/bin/python3
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/miles.git "$REPRO/miles"
-git -C "$REPRO/miles" checkout --detach 53c22ad66b91d893d4184af1625664dc95aa8a7f
+git -C "$REPRO/miles" checkout --detach 5d16965903a824595dad0d0c460d5441ebe190ad
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/Megatron-Bridge.git "$REPRO/bridge"
 git -C "$REPRO/bridge" checkout --detach 7ec93daf3a741398b2b74901e3bfab01bd210b44
 git -C "$REPRO/bridge" submodule update --init --depth 1 3rdparty/Megatron-LM
 
 uv pip install --python "$P" --target "$REPRO/deps" --no-deps transformers==5.23.0
-(cd "$REPRO/flashinfer" && FLASHINFER_BUILD_NO_PIP=1 FLASHINFER_BUILD_VERSION=0.7.7 \
+(cd "$REPRO/flashinfer" && FLASHINFER_BUILD_NO_PIP=1 \
   uv pip install --python "$P" --no-deps --no-build-isolation .)
+# Precompiled kernels must match the fork's version to be used.
+uv pip install --python "$P" --no-deps --index-url https://flashinfer.ai/whl flashinfer-cubin==0.7.8.post1
+uv pip install --python "$P" --no-deps --index-url https://flashinfer.ai/whl/cu134 \
+  flashinfer-jit-cache==0.7.8.post1+cu134 flashinfer-jit-cache-sm103a==0.7.8.post1+cu134
 ```
 
 ## 3. Compare the trainer with a saved rollout
@@ -92,7 +98,7 @@ uv pip install --python "$P" --target "$REPRO/deps" --no-deps transformers==5.23
 First run the SGLang recipe with one GPU. Its check writes `rollout-$RECIPE.json`. Stop the server before starting the trainer on the same GPU.
 
 ```bash score
-export MODEL=${MODEL:-$REPRO/model} RECIPE=${RECIPE:-online}
+export MODEL=${MODEL:-$REPRO/model} RECIPE=${RECIPE:-nvfp4}
 export ROLLOUT=${ROLLOUT:-$REPRO/rollout-$RECIPE.json}
 export PYTHONPATH="$REPRO/deps:$REPRO/te:$REPRO/miles:$REPRO/bridge/src:$REPRO/bridge/3rdparty/Megatron-LM:$REPRO/sglang/python"
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 MAMBA_DETERMINISTIC=1
@@ -111,7 +117,7 @@ from megatron.core.transformer.module import Float16Module
 from miles.backends.megatron_utils.checkpoint import _load_checkpoint_hf
 from miles.backends.megatron_utils.parallel import get_packed_seq_params
 from miles_plugins.models.muse_glimmer import MODEL_PROVIDER
-from miles_plugins.models.muse_glimmer.precision import install_online_precision
+from miles_plugins.models.muse_glimmer.precision import install_precision
 from miles_plugins.models.muse_glimmer.provider import muse_glimmer_model_provider
 
 model_path, recipe, rollout = os.environ["MODEL"], os.environ["RECIPE"], os.environ["ROLLOUT"]
@@ -143,7 +149,7 @@ base = muse_glimmer_model_provider(args=args).cuda()
 model = Float16Module(base.config, base).eval()
 _load_checkpoint_hf([model], optimizer=None, args=args, load_path=model_path)
 if recipe != "bf16":
-    print("quantized layers", install_online_precision(base, recipe))
+    print("quantized layers", install_precision(base, recipe))
 
 rows = json.load(open(rollout))
 different = total = 0
@@ -184,7 +190,7 @@ PY
 Expected output is `0 of 256 log probabilities differ` for each recipe. To confirm that the check can fail, score the NVFP4 rollout with the BF16 trainer:
 
 ```bash negative
-RECIPE=bf16 ROLLOUT="$REPRO/rollout-online.json" \
+RECIPE=bf16 ROLLOUT="$REPRO/rollout-nvfp4.json" \
   "$P" -m torch.distributed.run --standalone --nproc_per_node=1 "$REPRO/score.py"
 ```
 
@@ -215,7 +221,7 @@ BF16 training takes these flags on top of a normal Miles launch. See `docs/advan
 
 ## Limits
 
-- NVFP4 and MXFP8 training runs on one GPU without LoRA. `install_online_precision` raises an error otherwise, and Miles has no command-line flag for it yet.
+- NVFP4 and MXFP8 training runs on one GPU without LoRA. `install_precision` raises an error otherwise, and Miles has no command-line flag for it yet.
 - An NVFP4 or MXFP8 optimizer step followed by a weight sync to SGLang is untested.
 - One host only.
 - Megatron-Bridge is archived. The same fixes for Megatron-LM are on its [own branch](https://github.com/bzhng-development/Megatron-LM/tree/glimmer/zero-kl-work), for when Miles moves to a newer Megatron-LM.
