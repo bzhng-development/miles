@@ -102,6 +102,12 @@ class GQAAttentionSpec(AttentionSpecBase):
         )
 
 
+def _glimmer_o_in_local(module: nn.Module, _context: AttachContext) -> int:
+    # When ranks share a KV head, num_attention_heads_per_partition describes
+    # a whole query group before MCore selects this rank's queries.
+    return module.linear_proj.weight.shape[1]
+
+
 class _GlimmerSplitQKVG(LoRASplitAdapter):
     def __init__(self, attention, hf_prefix, context, active):
         self.geometry = GlimmerQKVG(
@@ -109,16 +115,33 @@ class _GlimmerSplitQKVG(LoRASplitAdapter):
             attention.num_query_groups_per_partition,
             attention.hidden_size_per_attention_head,
         )
+        self._parts = max(1, context.tp_size // context.transformer_config.num_query_groups)
+        self._tp_group = attention.tp_group if self._parts > 1 else None
         super().__init__(
             hf_prefix=hf_prefix,
             reference=attention.linear_qkv.weight,
             context=context,
             projections=active,
-            rows_by_param_prefix=self.geometry.rows,
+            rows_by_param_prefix={name: width // self._parts for name, width in self.geometry.rows.items()},
         )
 
     def _pack(self, delta: torch.Tensor) -> torch.Tensor:
-        return self.geometry.pack_delta(delta)
+        if self._parts == 1:
+            return self.geometry.pack_delta(delta)
+
+        # Keep the optional MCore dependency out of CPU-only adapter imports.
+        from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
+
+        # HF partitions each B separately. MCore partitions the packed
+        # [queries, gates, key, value] for one KV group. Route the deltas
+        # into that order, with reduce-scatter as the adjoint of the gather.
+        gathered = all_gather_last_dim_from_tensor_parallel_region(delta, group=self._tp_group)
+        index, part = divmod(self.context.tp_rank, self._parts)
+        width = delta.size(-1)
+        local = gathered.narrow(-1, index * self._parts * width, self._parts * width)
+        slots = local.unflatten(-1, (self._parts, width)).split(tuple(self._rows_by_param_prefix.values()), dim=-1)
+        packed = torch.cat([slot.flatten(-2) for slot in slots], dim=-1)
+        return packed.narrow(-1, part * width, width).contiguous()
 
 
 class MuseGlimmerAttentionSpec(GQAAttentionSpec):
@@ -128,6 +151,7 @@ class MuseGlimmerAttentionSpec(GQAAttentionSpec):
     layout = dataclasses.replace(
         GQAAttentionSpec.layout,
         name=name,
+        singles=(dataclasses.replace(GQAAttentionSpec.layout.singles[0], in_dim=_glimmer_o_in_local),),
         fused=(
             FusedAttach(
                 module_attr="linear_qkv",
@@ -151,9 +175,14 @@ class MuseGlimmerAttentionSpec(GQAAttentionSpec):
         )
 
     def validate(self, config, *, tp_size: int) -> None:
-        super().validate(config, tp_size=tp_size)
         assert config.attention_output_gate, "Glimmer requires an attention output gate"
-        assert config.num_query_groups % tp_size == 0, "Glimmer needs whole KV groups on each TP rank"
+        groups = config.num_query_groups
+        if groups >= tp_size:
+            assert groups % tp_size == 0, "Glimmer needs whole KV groups on each TP rank"
+        else:
+            assert tp_size % groups == 0, "Glimmer requires an equal number of ranks per KV group"
+            assert config.num_attention_heads % tp_size == 0, "Each rank needs whole Glimmer query heads"
+            assert config.kv_channels % (tp_size // groups) == 0, "Glimmer K and V rows must divide evenly"
 
 
 class MLAAttentionSpec(AttentionSpecBase):

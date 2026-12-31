@@ -38,8 +38,10 @@ def _attach(targets, tp_size=1, tp_rank=0):
     layer.layer_number = 1
     layer.self_attention = nn.Module()
     attention = layer.self_attention
-    attention.num_attention_heads_per_partition = 4 // tp_size
-    attention.num_query_groups_per_partition = 2 // tp_size
+    # When ranks share a KV head, MCore first gathers its entire query group.
+    attention.num_attention_heads_per_partition = 4 // min(tp_size, 2)
+    attention.num_query_groups_per_partition = max(1, 2 // tp_size)
+    attention.tp_group = None
     attention.hidden_size_per_attention_head = 2
 
     def linear(cols, rows, partition_dim):
@@ -155,6 +157,29 @@ def test_tp2_qkvo_adapter_leaves_gate_zero(tmp_path, rank):
     kv = torch.arange(4).chunk(2)[rank] * 16
     expected = torch.cat((q, torch.zeros(4), 2 * kv, 3 * kv))
     torch.testing.assert_close(actual[0], expected, atol=0, rtol=0)
+
+
+def test_tp4_split_kv_group_keeps_gate_and_gradients(monkeypatch):
+    from megatron.core.tensor_parallel import mappings
+
+    # Each rank holds two Q, two gate, one K and one V row in HF order.
+    logical = torch.arange(24.0).reshape(4, 6).requires_grad_()
+    gathered = logical.flatten().unsqueeze(0)
+    monkeypatch.setattr(mappings, "all_gather_last_dim_from_tensor_parallel_region", lambda x, group: gathered)
+    slices = []
+    for rank in range(4):
+        layer = _attach(("q_proj", "k_proj", "v_proj", "o_proj"), tp_size=4, tp_rank=rank)
+        adapter = layer.self_attention.lora_qkv_adapter
+        assert adapter.q_B.shape == (2, 2)
+        assert adapter.k_B.shape == (1, 2)
+        assert layer.self_attention.lora_o_adapter.o_A.shape == (2, 2)
+        slices.append(adapter._pack(logical[rank : rank + 1]))
+    actual = torch.cat(slices, dim=-1).flatten()
+    order = [0, 1, 6, 7, 2, 3, 8, 9, 4, 10, 5, 11]
+    indices = torch.tensor(order + [i + 12 for i in order])
+    torch.testing.assert_close(actual, logical.flatten()[indices], atol=0, rtol=0)
+    actual.backward(torch.arange(24.0))
+    torch.testing.assert_close(logical.grad.flatten(), indices.argsort().float(), atol=0, rtol=0)
 
 
 def test_provider_checks_raw_export_geometry():
