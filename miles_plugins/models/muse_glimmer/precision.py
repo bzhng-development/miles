@@ -20,11 +20,11 @@ def shared_amax(x: torch.Tensor, *, rowwise: bool, process_group=None) -> torch.
 
 
 def _global_scales(x, mode, scale, process_group):
-    if mode in ("online", "weight"):
+    if mode in ("per_token", "weight"):
         if scale is not None and process_group is not None:
             raise ValueError("Supply either the shared peak or the reduction group")
         if scale is None:
-            scale = shared_amax(x, rowwise=mode == "online", process_group=process_group)
+            scale = shared_amax(x, rowwise=mode == "per_token", process_group=process_group)
         peak = scale.reshape(-1).clamp_min(1.0e-12)
         # Tensor/Tensor division avoids a rounded reciprocal times 2688 on CUDA.
         encode = torch.div(torch.full_like(peak, 2688.0), peak)
@@ -54,14 +54,14 @@ def _pack_e2m1(x):
 def nvfp4_pack(x: torch.Tensor, *, mode: str, scale: torch.Tensor | None = None, process_group=None):
     """Return linear E2M1 bytes, E4M3 blocks and FP32 secondary factors.
 
-    For static activations, scale is the checkpoint's decode scale. For online
+    For static activations, scale is the checkpoint's decode scale. For per-token
     activations or weights it can be a previously reduced FP32 maximum.
     """
     if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.size(1) or x.size(1) % 16:
         raise ValueError("Glimmer FP4 requires a BF16 matrix with 16-wide blocks")
     m, k = x.shape
     if scale is not None and (
-        scale.dtype != torch.float32 or scale.device != x.device or scale.numel() != (m if mode == "online" else 1)
+        scale.dtype != torch.float32 or scale.device != x.device or scale.numel() != (m if mode == "per_token" else 1)
     ):
         raise ValueError("Invalid Glimmer FP32 scale layout")
     encode, decode = _global_scales(x, mode, scale, process_group)
@@ -153,7 +153,7 @@ class _ScaledLinear(torch.autograd.Function):
             if kind == "nv":
                 if bias is not None:
                     raise ValueError("NVFP4 text projections have no bias")
-                a, xs, xi = nvfp4_pack(flat, mode="online")
+                a, xs, xi = nvfp4_pack(flat, mode="per_token")
                 xq = nvfp4_unpack(a, xs, xi)
                 out = flashinfer.mm_fp4(
                     a, w.t(), _interleave(xs), _interleave(ws), alpha=xi * wi, out_dtype=x.dtype, batch_invariant=True
@@ -218,19 +218,19 @@ def _embedding_forward(module):
     return forward
 
 
-def install_online_precision(model, recipe: str) -> dict[str, int]:
-    """Run the BF16 trainer with the rollout engine's online NVFP4 or MXFP8 forward.
+def install_precision(model, recipe: str) -> dict[str, int]:
+    """Run the BF16 trainer with the rollout engine's NVFP4 or MXFP8 forward.
 
     The optimizer still owns the BF16 weights. Every forward packs the current
     values, so there is no separate quantized copy to synchronize.
     """
-    if recipe not in ("online", "mxfp8"):
-        raise ValueError(f"Expected online or mxfp8 Glimmer precision, got {recipe!r}")
+    if recipe not in ("nvfp4", "mxfp8"):
+        raise ValueError(f"Expected nvfp4 or mxfp8 Glimmer precision, got {recipe!r}")
     config = model.config
     if config.tensor_model_parallel_size != 1:
-        raise NotImplementedError("Online Glimmer precision needs shared weight peaks above TP1")
+        raise NotImplementedError("Glimmer NVFP4 and MXFP8 need shared weight peaks above TP1")
     if not config.batch_invariant_mode:
-        raise ValueError("Online Glimmer precision requires batch-invariant training")
+        raise ValueError("Glimmer NVFP4 and MXFP8 require batch-invariant training")
     counts = {"mx": 0, "nv": 0, "w4a16": 0, "embedding": 0}
     attention, mlp = ("mx", "mx") if recipe == "mxfp8" else ("w4a16", "nv")
 
@@ -243,12 +243,12 @@ def install_online_precision(model, recipe: str) -> dict[str, int]:
     for layer in model.decoder.layers:
         for host in (layer.self_attention, layer.mlp):
             if any(name.startswith("lora_") for name, _ in host.named_children()):
-                raise NotImplementedError("Online Glimmer precision does not cover trainer LoRA yet")
+                raise NotImplementedError("Glimmer NVFP4 and MXFP8 do not cover trainer LoRA yet")
         replace(layer.self_attention.linear_qkv, attention, _projection_forward)
         replace(layer.self_attention.linear_proj, attention, _projection_forward)
         replace(layer.mlp.linear_fc1, mlp, _projection_forward)
         replace(layer.mlp.linear_fc2, mlp, _projection_forward)
-    if recipe == "online":
+    if recipe == "nvfp4":
         embedding = model.embedding.word_embeddings
         embedding.forward = _embedding_forward(embedding)
         counts["embedding"] = 1
@@ -258,5 +258,5 @@ def install_online_precision(model, recipe: str) -> dict[str, int]:
     for layer in model.vision_tower.layers:
         for module in (layer.attn.q_proj, layer.attn.k_proj, layer.attn.v_proj, layer.attn.proj, layer.mlp.fc2):
             replace(module, "mx", _vision_forward)
-        replace(layer.mlp.fc1, "w4a16" if recipe == "online" else "mx", _vision_forward)
+        replace(layer.mlp.fc1, "w4a16" if recipe == "nvfp4" else "mx", _vision_forward)
     return counts
