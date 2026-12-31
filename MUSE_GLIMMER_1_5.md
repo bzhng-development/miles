@@ -2,7 +2,7 @@
 
 RL training of `meta-models/Muse-Glimmer-1.5-30B` on Megatron with zero KL against the SGLang rollout. Weights and gradients stay in BF16. For `nvfp4` and `mxfp8`, `install_precision` replaces the forward of each quantized layer with the rollout's arithmetic. There is no PR or issue for this work yet.
 
-**Status, 31 December 2026:** the setup steps below ran from scratch in a clean container on the 31 December nightly. The GPU commands are queued on the same image.
+**Status, 31 December 2026:** setup, serve and the batch-invariance check ran as written in a clean container on the 31 December nightly. The benchmark and the Miles trainer commands are queued on the same image.
 
 **Pipeline:** SGLang rollout with FP32 log-probabilities → packed replay in Miles → KL check → loss, backward and optimizer step → BF16 weight sync → SGLang repacks to NVFP4 or MXFP8.
 
@@ -23,7 +23,7 @@ W4A16 means NVFP4 weights with BF16 activations. The layer formats of each recip
 
 ## Results
 
-One host with B300 SXM6 GPUs. Measured on the previous nightly with FlashInfer 0.7.7. Reruns on the image in section 1 are queued.
+One host with B300 SXM6 GPUs. `nvfp4` and `mxfp8` KL was measured on the image in section 1. BF16 KL and the step times were measured on the 15 December nightly with FlashInfer 0.7.7, and reruns are queued.
 
 ### KL against the rollout
 
@@ -31,7 +31,7 @@ The trainer replays the sampled tokens. Its FP32 log-probabilities over the full
 
 | Check | `bf16` | `nvfp4` | `mxfp8` |
 | --- | --- | --- | --- |
-| Text and image prompts, separate and packed, 1 GPU | KL 0 | KL 0 with the previous kernels, 36 positions. Rerun queued | KL 0, 36 positions |
+| Text and image prompts, separate and packed, 1 GPU | KL 0 | KL 0, 36 positions | KL 0, 36 positions |
 | BF16 trainer on the same rollout (control) | | Max KL 0.0946 | Max KL 0.0086 |
 | 132 sampled actions at TP 1, 2, 4 and 8 | KL 0, 264 positions per TP | Not supported | Not supported |
 | Backward pass | Finite gradients | Finite gradients for every trainable weight | Finite gradients for every trainable weight |
