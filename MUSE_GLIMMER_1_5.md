@@ -2,7 +2,7 @@
 
 RL training of `meta-models/Muse-Glimmer-1.5-30B` on Megatron with zero KL against the SGLang rollout. Weights and gradients stay in BF16. For `nvfp4` and `mxfp8`, `install_precision` replaces the forward of each quantized layer with the rollout's arithmetic. There is no PR or issue for this work yet.
 
-**Status, 31 December 2026:** the setup, serve, check, benchmark and trainer scoring commands ran as written on the 31 December nightly. The setup ran on the previous commit of this branch. The commits since then change no compiled code.
+**Status, 31 December 2026:** the serve, check, benchmark and trainer scoring commands ran as written on the 31 December nightly with the commits pinned below. The setup ran as written on an earlier commit of this branch. The commits since then change no compiled code.
 
 **Pipeline:** SGLang rollout with FP32 log-probabilities → packed replay in Miles → KL check → loss, backward and optimizer step → BF16 weight sync → SGLang repacks to NVFP4 or MXFP8.
 
@@ -23,7 +23,7 @@ W4A16 means NVFP4 weights with BF16 activations. The layer formats of each recip
 
 ## Results
 
-One host with B300 SXM6 GPUs. KL was measured on the image in section 1 for all three recipes. The 264-position BF16 replay and the step times were measured on the 15 December nightly with FlashInfer 0.7.7.
+One host with B300 SXM6 GPUs. KL was measured on the image in section 1 for all three recipes. The multi-GPU trainer check and the step times were measured on the 15 December nightly with FlashInfer 0.7.7.
 
 ### KL against the rollout
 
@@ -31,14 +31,16 @@ The trainer replays the sampled tokens. Its FP32 log-probabilities over the full
 
 | Check | `bf16` | `nvfp4` | `mxfp8` |
 | --- | --- | --- | --- |
-| Text and image prompts, separate and packed, 1 GPU | KL 0 | KL 0, 36 positions | KL 0, 36 positions |
-| The same prompts, NVFP4 KV on the 13 global layers, 1 GPU | KL 0 | KL 0, 36 positions | Not tested |
-| BF16 trainer on the same rollout (control) | | Max KL 0.0946 | Max KL 0.0086 |
-| 132 sampled actions at TP 1, 2, 4 and 8 | KL 0, 264 positions per TP | Not supported | Not supported |
+| Text and image prompts, separate and packed, 1 GPU | KL 0, 36 positions | KL 0, 36 positions | KL 0, 36 positions |
+| The same prompts, FP8 KV on the 13 global layers | KL 0, 36 positions | KL 0, 36 positions | KL 0, 36 positions |
+| The same prompts, NVFP4 KV on the 13 global layers | KL 0, 36 positions | KL 0, 36 positions | Not tested |
+| 132 sampled actions on four real screenshots, 64 tokens each, packed in threes | 0 of 8,448 log-probabilities differ | 0 of 8,448 differ, also with NVFP4 KV | 0 of 8,448 differ, with FP8 KV |
+| BF16 trainer on the same rollout (control) | | Max KL 0.0997 | Max KL 0.0039 |
+| Trainer at TP 2, 4 and 8 | KL 0 on an earlier commit, before the global layers moved to FlashInfer | Not supported | Not supported |
 | Backward pass | Finite gradients | Finite gradients for every trainable weight | Finite gradients for every trainable weight |
-| Decoder LoRA | Supported | Not supported | Not supported |
+| Decoder LoRA | Supported. KL was last checked before the global layers moved to FlashInfer | Not supported | Not supported |
 
-SGLang and Miles call the same FlashInfer GEMMs. A KL of 0 therefore validates packing, scales and model code, but it is not an independent check of the GEMMs.
+SGLang and Miles call the same FlashInfer GEMMs and attention. A KL of 0 therefore validates packing, scales and model code, but it is not an independent check of those kernels.
 
 ### BF16 step time
 
@@ -54,10 +56,10 @@ Rollout throughput alone is 94.2% of default. These are short prompts, so the sp
 ### BF16 training checks
 
 - **Resume:** ten updates in one run match five updates, a restart and five more. Weights and optimizer state are bit-identical, for LoRA and for full-weight training.
-- **Learning:** over 100 updates on two repeated browser tasks, successes per ten updates rose from 21 to 135 of 160 with frozen vision and from 18 to 134 of 160 with trainable vision.
+- **Learning:** over 100 updates on two repeated tasks, successes per ten updates rose from 21 to 135 of 160 with frozen vision and from 18 to 134 of 160 with trainable vision.
 - **Generalization:** not shown. On 128 held-out rule tasks the base model solved 0, the frozen-vision run 2 and the trainable-vision run 3.
 
-The browser tasks and their training loop are not part of this branch. No training run has used `nvfp4` or `mxfp8` yet.
+This was a small functional test. Each task is two saved screenshots, and each action is one token that picks a numbered button, so the gain only shows that the model learned four fixed answers. The tasks and their training loop are not part of this branch. No training run has used `nvfp4` or `mxfp8` yet.
 
 ## 1. Environment
 
@@ -65,10 +67,10 @@ The browser tasks and their training loop are not part of this branch. No traini
 | --- | --- |
 | Docker image | `radixark/miles:dev-202612311231` |
 | Image digest | `sha256:c6039da3211f20743ac41834b31a2b37050011749c0076daaf46acc6dc37e828` |
-| Miles | `19b420dbd77b28beab89f6c10279375bb5b33209` |
+| Miles | `2b91d540b1c348d3b68f3b63b3e6052b0031e854` |
 | Megatron-Bridge | `7ec93daf3a741398b2b74901e3bfab01bd210b44` |
 | Megatron-LM | `935fd60fc6234ab98c92437e20f91296e3be5e6a`, the Bridge submodule |
-| SGLang | `293225fdb51d53a1a654620c3695f6d5bb8319a1` |
+| SGLang | `c57b55011916cf29dddd95217de699efbcd5511c` |
 | FlashInfer | `733c30240b630fc63d6d0beaca2eb9250a14863b`, based on v0.7.8.post1 |
 | Transformer Engine / Transformers | 2.22.0 / 5.23.0 |
 | Runtime | Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4 |
@@ -93,7 +95,7 @@ set -euo pipefail
 export REPRO=/repro
 export P=/opt/sglang/bin/python3
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/miles.git "$REPRO/miles"
-git -C "$REPRO/miles" checkout --detach 19b420dbd77b28beab89f6c10279375bb5b33209
+git -C "$REPRO/miles" checkout --detach 2b91d540b1c348d3b68f3b63b3e6052b0031e854
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/Megatron-Bridge.git "$REPRO/bridge"
 git -C "$REPRO/bridge" checkout --detach 7ec93daf3a741398b2b74901e3bfab01bd210b44
 git -C "$REPRO/bridge" submodule update --init --depth 1 3rdparty/Megatron-LM
@@ -112,7 +114,7 @@ uv pip install --python "$P" --no-deps --index-url https://flashinfer.ai/whl/cu1
 
 Run the SGLang recipe with `TP=1` and the same `RECIPE` and `KV` first. Its batch-invariance check writes `rollout-$RECIPE-$KV.json`. Stop the server before starting the trainer on the same GPU.
 
-The script packs two requests per batch, replays the sampled tokens and compares the FP32 log-probability of each one. `RECIPE` is `bf16`, `nvfp4` or `mxfp8`. `KV` is `auto` or `fp4_e4m3_block16`. The second one makes `install_nvfp4_kv_cache` round K and V on the 13 global layers as the rollout stores them, and run those layers on the same FlashInfer attention kernel. FlashAttention-4 computes their backward pass.
+The script packs two requests per batch, replays the sampled tokens and compares the FP32 log-probability of each one. `RECIPE` is `bf16`, `nvfp4` or `mxfp8`. `KV` is `auto`, `fp8_e4m3` or `fp4_e4m3_block16`. `install_rollout_attention` runs the 13 global layers on the rollout's FlashInfer attention kernel and rounds their K and V as the rollout stores them. FlashAttention-4 computes their backward pass. The model provider already installs it with BF16 KV in batch-invariant mode, so only a quantized KV cache needs the explicit call.
 
 ```bash score
 export MODEL=${MODEL:-$REPRO/model} RECIPE=${RECIPE:-nvfp4} KV=${KV:-auto}
@@ -134,7 +136,7 @@ from megatron.core.transformer.module import Float16Module
 from miles.backends.megatron_utils.checkpoint import _load_checkpoint_hf
 from miles.backends.megatron_utils.parallel import get_packed_seq_params
 from miles_plugins.models.muse_glimmer import MODEL_PROVIDER
-from miles_plugins.models.muse_glimmer.precision import install_nvfp4_kv_cache, install_precision
+from miles_plugins.models.muse_glimmer.precision import install_precision, install_rollout_attention
 from miles_plugins.models.muse_glimmer.provider import muse_glimmer_model_provider
 
 model_path, recipe, rollout = os.environ["MODEL"], os.environ["RECIPE"], os.environ["ROLLOUT"]
@@ -167,8 +169,7 @@ model = Float16Module(base.config, base).eval()
 _load_checkpoint_hf([model], optimizer=None, args=args, load_path=model_path)
 if recipe != "bf16":
     print("quantized layers", install_precision(base, recipe))
-if os.environ["KV"] == "fp4_e4m3_block16":
-    print("NVFP4 KV layers", install_nvfp4_kv_cache(base))
+install_rollout_attention(base, os.environ["KV"])
 
 rows = json.load(open(rollout))
 different = total = 0
@@ -221,10 +222,11 @@ This must report mismatches.
 cd "$REPRO/miles"
 "$P" -m pytest -q tests/fast/backends/megatron_utils/lora/native/test_muse_glimmer.py \
   tests/fast/backends/training_utils/loss/hub/test_response_precision.py \
-  tests/fast/backends/training_utils/test_true_on_policy_data_log_dtype.py
+  tests/fast/backends/training_utils/test_true_on_policy_data_log_dtype.py \
+  tests/fast/miles_plugins/models/test_muse_glimmer_kv_cache.py
 ```
 
-20 tests pass on CPU.
+26 tests pass on CPU.
 
 ## 5. Launch flags for BF16 training
 
@@ -242,7 +244,8 @@ Add these to a normal Miles launch. LoRA targets are described in `docs/advanced
 
 - `nvfp4` and `mxfp8` run at TP 1 without LoRA. `install_precision` raises an error otherwise, and Miles has no command-line flag for it yet.
 - An optimizer step followed by a weight sync to SGLang is untested for `nvfp4` and `mxfp8`.
-- The trainer matches rollouts with a BF16 or NVFP4 KV cache. It has no FP8 KV forward.
-- The NVFP4 KV forward runs on 1 GPU without context parallelism. Its backward pass gives finite gradients, but no optimizer step has been run with it.
+- The global layers use FlashInfer's kernel in the forward pass and FlashAttention-4 in the backward pass. No optimizer step has been run with that split yet. The step times and training checks above used FlashAttention-4 for both.
+- The rollout attention forward does not support context parallelism.
+- A rollout with a quantized KV cache needs `--kv-cache-dtype-skip-layers sliding_window`. The trainer does not match FP8 KV on the sliding-window layers.
 - One host only.
 - Megatron-Bridge is archived. The same model fixes for Megatron-LM are on its [own branch](https://github.com/bzhng-development/Megatron-LM/tree/glimmer/zero-kl-work), for when Miles moves to a newer Megatron-LM.
