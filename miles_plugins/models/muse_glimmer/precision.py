@@ -283,7 +283,7 @@ class _RolloutAttention(torch.autograd.Function):
         return *torch.autograd.grad(out, inputs, grad.view_as(out)), None, None
 
 
-def _rollout_attention_forward(attention, kv_cache_dtype, full_attention=None):
+def _rollout_attention_forward(attention, kv_cache_dtype, full_attention):
     # The class forward, so that a second install replaces the first one.
     forward = type(attention).forward.__get__(attention)
 
@@ -293,8 +293,6 @@ def _rollout_attention_forward(attention, kv_cache_dtype, full_attention=None):
         def attend(q, k, v):
             return forward(q, k, v, *args, packed_seq_params=packed_seq_params, **kwargs)
 
-        if full_attention is None:
-            return attend(query, key, value)
         if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
             raise NotImplementedError("Glimmer full-attention layers need packed THD batches")
 
@@ -309,8 +307,9 @@ def _rollout_attention_forward(attention, kv_cache_dtype, full_attention=None):
 def install_rollout_attention(model, kv_cache_dtype: str = "auto") -> None:
     """Attend as SGLang does with this --kv-cache-dtype.
 
-    Full-attention layers use the rollout's FlashInfer kernel and sliding-window
-    layers keep FlashAttention 4. NVFP4 covers the full-attention layers only.
+    Full-attention layers use the rollout's FlashInfer kernel and KV cache dtype.
+    Sliding-window layers keep FlashAttention 4 and BF16, so a quantized rollout
+    cache needs --kv-cache-dtype-skip-layers sliding_window.
     """
     from megatron.core.transformer.utils import is_layer_window_attention
 
@@ -324,8 +323,6 @@ def install_rollout_attention(model, kv_cache_dtype: str = "auto") -> None:
         attention = layer.self_attention.core_attention
         if not is_layer_window_attention(config.window_size, config.window_attn_skip_freq, layer.layer_number):
             attention.forward = _rollout_attention_forward(attention, kv_cache_dtype, full_attention)
-        elif kv_cache_dtype == "fp8_e4m3":
-            attention.forward = _rollout_attention_forward(attention, kv_cache_dtype)
 
 
 def install_precision(model, recipe: str) -> dict[str, int]:
