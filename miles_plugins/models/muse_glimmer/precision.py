@@ -101,8 +101,14 @@ class _StraightThrough(torch.autograd.Function):
 
 def kv_for_attention(x: torch.Tensor) -> torch.Tensor:
     """Straight-through round trip on the global K/V head dimension."""
-    flat = x.reshape(-1, x.shape[-1])
-    qdq = nvfp4_unpack(*nvfp4_pack(flat.detach(), mode="unit")).reshape_as(x)
+    blocks = x.detach().float().unflatten(-1, (-1, 16))
+    scales = (blocks.abs().amax(-1, keepdim=True) * (1.0 / 6.0)).clamp(2**-9, 448.0).to(torch.float8_e4m3fn).float()
+    # The rollout cache divides by the block scale and stores no negative zero.
+    scaled = (blocks / scales).clamp(-6.0, 6.0)
+    mag = scaled.abs()
+    step = torch.where(mag < 2.0, 0.5, torch.where(mag < 4.0, 1.0, 2.0))
+    rounded = (mag / step).round() * step * scaled.sign()
+    qdq = (rounded * scales).flatten(-2).to(x.dtype) + 0.0
     return _StraightThrough.apply(x, qdq) if x.requires_grad else qdq
 
 
@@ -216,6 +222,92 @@ def _embedding_forward(module):
         return out.view(*ids.shape, -1)
 
     return forward
+
+
+class _FullAttention:
+    """FlashInfer's batch-invariant causal attention, planned once per packed batch."""
+
+    def __init__(self, device):
+        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
+
+        # The size FlashInfer recommends. It bounds split-KV parallelism, never bits.
+        workspace = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+        self.wrapper = BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD", batch_invariant=True)
+        self.planned = None
+
+    def __call__(self, packed_seq_params, query, key, value):
+        if self.planned is not packed_seq_params:
+            offsets = packed_seq_params.cu_seqlens_q.int()
+            self.wrapper.plan(
+                offsets,
+                offsets,
+                query.size(1),
+                key.size(1),
+                query.size(2),
+                causal=True,
+                sm_scale=query.size(2) ** -0.5,
+                q_data_type=query.dtype,
+                kv_data_type=key.dtype,
+                o_data_type=query.dtype,
+            )
+            self.planned = packed_seq_params
+        return self.wrapper.run(query, key, value)
+
+
+class _RolloutAttention(torch.autograd.Function):
+    """Forward through the rollout kernel, backward through the module's own attention."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, rollout, attend):
+        ctx.attend = attend
+        ctx.save_for_backward(query, key, value)
+        return rollout(query, key, value).flatten(1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        inputs = [x.detach().requires_grad_() for x in ctx.saved_tensors]
+        with torch.enable_grad():
+            out = ctx.attend(*inputs)
+        return *torch.autograd.grad(out, inputs, grad.view_as(out)), None, None
+
+
+def _kv_cache_forward(attention, full_attention):
+    forward = attention.forward
+
+    def quantized(query, key, value, *args, packed_seq_params=None, **kwargs):
+        if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
+            raise NotImplementedError("The NVFP4 KV cache forward needs packed THD batches")
+
+        def attend(q, k, v):
+            return forward(q, k, v, *args, packed_seq_params=packed_seq_params, **kwargs)
+
+        def rollout(q, k, v):
+            return full_attention(packed_seq_params, q, k, v)
+
+        return _RolloutAttention.apply(query, kv_for_attention(key), kv_for_attention(value), rollout, attend)
+
+    return quantized
+
+
+def install_nvfp4_kv_cache(model) -> int:
+    """Round K and V as SGLang's fp4_e4m3_block16 KV cache does.
+
+    Only the full-attention layers store NVFP4, and they attend with the rollout's
+    FlashInfer kernel. Sliding-window layers keep BF16 and FlashAttention 4.
+    """
+    from megatron.core.transformer.utils import is_layer_window_attention
+
+    config, count = model.config, 0
+    if config.context_parallel_size != 1:
+        raise NotImplementedError("The NVFP4 KV cache forward does not support context parallelism")
+    full_attention = _FullAttention(next(model.parameters()).device)
+    for layer in model.decoder.layers:
+        if is_layer_window_attention(config.window_size, config.window_attn_skip_freq, layer.layer_number):
+            continue
+        attention = layer.self_attention.core_attention
+        attention.forward = _kv_cache_forward(attention, full_attention)
+        count += 1
+    return count
 
 
 def install_precision(model, recipe: str) -> dict[str, int]:
