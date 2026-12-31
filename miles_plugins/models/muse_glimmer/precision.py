@@ -60,7 +60,9 @@ def nvfp4_pack(x: torch.Tensor, *, mode: str, scale: torch.Tensor | None = None,
     if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.size(1) or x.size(1) % 16:
         raise ValueError("Glimmer FP4 requires a BF16 matrix with 16-wide blocks")
     m, k = x.shape
-    if scale is not None and (scale.dtype != torch.float32 or scale.device != x.device or scale.numel() != (m if mode == "online" else 1)):
+    if scale is not None and (
+        scale.dtype != torch.float32 or scale.device != x.device or scale.numel() != (m if mode == "online" else 1)
+    ):
         raise ValueError("Invalid Glimmer FP32 scale layout")
     encode, decode = _global_scales(x, mode, scale, process_group)
     tiles = x.float().reshape(m, k // 16, 16)
