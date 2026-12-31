@@ -68,5 +68,9 @@ def muse_glimmer_model_provider(pre_process=True, post_process=True, vp_stage=No
         vp_stage=vp_stage,
     )
 
+    if config.transformer.batch_invariant_mode:
+        from miles_plugins.models.muse_glimmer.precision import install_rollout_attention
+
+        install_rollout_attention(model)
     _wrap_bridge_forward(model)
     return model
