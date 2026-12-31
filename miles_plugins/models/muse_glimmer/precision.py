@@ -102,3 +102,146 @@ def kv_for_attention(x: torch.Tensor) -> torch.Tensor:
     flat = x.reshape(-1, x.shape[-1])
     qdq = nvfp4_unpack(*nvfp4_pack(flat.detach(), mode="unit")).reshape_as(x)
     return _StraightThrough.apply(x, qdq) if x.requires_grad else qdq
+
+
+def _mxfp8_pack(x: torch.Tensor):
+    from miles.utils.mxfp8 import mxfp8_quantize
+
+    codes, scales = mxfp8_quantize(x)
+    return codes.view(torch.float8_e4m3fn).contiguous(), scales.view(torch.uint8).reshape(x.size(0), -1).contiguous()
+
+
+def _mxfp8_unpack(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    blocks = torch.ldexp(torch.ones_like(scales, dtype=torch.float32), scales.int() - 127)
+    m, k = codes.shape
+    return (codes.float().reshape(m, k // 32, 32) * blocks[..., None]).reshape(m, k).bfloat16()
+
+
+class _ScaledLinear(torch.autograd.Function):
+    """Rollout projection arithmetic with straight-through BF16 gradients.
+
+    The gradients use the dequantized operands, so they follow the forward
+    pass that the sampled actions were scored with.
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, kind, peak):
+        from sglang.kernels.ops.gemm.glimmer_scaled_mm import glimmer_scaled_mm
+
+        flat = x.reshape(-1, x.size(-1)).contiguous()
+        weight = weight.contiguous()
+        needs_grad = any(ctx.needs_input_grad[:3])
+        if kind == "mx":
+            w, ws = _mxfp8_pack(weight)
+            a, xs = _mxfp8_pack(flat)
+            out = glimmer_scaled_mm(a, w, ws, kind="mx", xs=xs, bias=bias)
+            if needs_grad:
+                ctx.save_for_backward(_mxfp8_unpack(a, xs), _mxfp8_unpack(w, ws))
+        else:
+            w, ws, wi = nvfp4_pack(weight, mode="weight", scale=peak)
+            if kind == "nv":
+                a, xs, xi = nvfp4_pack(flat, mode="online")
+                out = glimmer_scaled_mm(a, w, ws, kind="nv", wi=wi, xs=xs, xi=xi, bias=bias)
+                if needs_grad:
+                    ctx.save_for_backward(nvfp4_unpack(a, xs, xi), nvfp4_unpack(w, ws, wi))
+            else:
+                out = glimmer_scaled_mm(flat, w, ws, kind="w4a16", wi=wi, bias=bias)
+                if needs_grad:
+                    ctx.save_for_backward(flat, nvfp4_unpack(w, ws, wi))
+        ctx.has_bias = bias is not None
+        ctx.shape = x.shape
+        return out.view(*x.shape[:-1], out.size(-1))
+
+    @staticmethod
+    def backward(ctx, grad):
+        xq, wq = ctx.saved_tensors
+        flat = grad.reshape(-1, grad.size(-1))
+        need_x, need_w, need_b = ctx.needs_input_grad[:3]
+        dx = (flat @ wq).view(ctx.shape) if need_x else None
+        dw = flat.t() @ xq if need_w else None
+        db = flat.sum(0) if need_b and ctx.has_bias else None
+        return dx, dw, db, None, None
+
+
+def _scaled_linear(x, weight, bias, kind):
+    if bias is not None and not bias.numel():
+        # Transformer Engine keeps an empty tensor when bias is disabled.
+        bias = None
+    peak = None if kind == "mx" else shared_amax(weight.detach(), rowwise=False)
+    return _ScaledLinear.apply(x, weight, bias, kind, peak)
+
+
+def _projection_forward(module, kind):
+    def forward(x, *args, **kwargs):
+        return _scaled_linear(x, module.weight, module.bias, kind), None
+
+    return forward
+
+
+def _vision_forward(module, kind):
+    return lambda x: _scaled_linear(x, module.weight, module.bias, kind)
+
+
+def _output_forward(module, kind):
+    def forward(input, weight, bias=None, *args, **kwargs):
+        return _scaled_linear(input, weight, bias, kind)
+
+    return forward
+
+
+def _embedding_forward(module):
+    def forward(ids):
+        weight = module.weight
+        flat = ids.reshape(-1)
+        rows = weight.index_select(0, flat)
+        peak = shared_amax(weight.detach(), rowwise=False)
+        # The secondary scale belongs to the full matrix. Every row packs independently after that.
+        rounded = nvfp4_unpack(*nvfp4_pack(rows.detach().contiguous(), mode="weight", scale=peak))
+        out = _StraightThrough.apply(rows, rounded) if rows.requires_grad else rounded
+        return out.view(*ids.shape, -1)
+
+    return forward
+
+
+def install_online_precision(model, recipe: str) -> dict[str, int]:
+    """Run the BF16 trainer with the rollout engine's online NVFP4 or MXFP8 forward.
+
+    The optimizer still owns the BF16 weights. Every forward packs the current
+    values, so there is no separate quantized copy to synchronize.
+    """
+    if recipe not in ("online", "mxfp8"):
+        raise ValueError(f"Expected online or mxfp8 Glimmer precision, got {recipe!r}")
+    config = model.config
+    if config.tensor_model_parallel_size != 1:
+        raise NotImplementedError("Online Glimmer precision needs shared weight peaks above TP1")
+    if not config.batch_invariant_mode:
+        raise ValueError("Online Glimmer precision requires batch-invariant training")
+    counts = {"mx": 0, "nv": 0, "w4a16": 0, "embedding": 0}
+    attention, mlp = ("mx", "mx") if recipe == "mxfp8" else ("w4a16", "nv")
+
+    def replace(module, kind, build):
+        if module.weight.dtype != torch.bfloat16:
+            raise TypeError(f"Expected BF16 Glimmer weights, got {module.weight.dtype}")
+        module.forward = build(module, kind)
+        counts[kind] += 1
+
+    for layer in model.decoder.layers:
+        for host in (layer.self_attention, layer.mlp):
+            if any(name.startswith("lora_") for name, _ in host.named_children()):
+                raise NotImplementedError("Online Glimmer precision does not cover trainer LoRA yet")
+        replace(layer.self_attention.linear_qkv, attention, _projection_forward)
+        replace(layer.self_attention.linear_proj, attention, _projection_forward)
+        replace(layer.mlp.linear_fc1, mlp, _projection_forward)
+        replace(layer.mlp.linear_fc2, mlp, _projection_forward)
+    if recipe == "online":
+        embedding = model.embedding.word_embeddings
+        embedding.forward = _embedding_forward(embedding)
+        counts["embedding"] = 1
+        head = model.output_layer
+        head._forward_impl = _output_forward(head, "w4a16")
+        counts["w4a16"] += 1
+    for layer in model.vision_tower.layers:
+        for module in (layer.attn.q_proj, layer.attn.k_proj, layer.attn.v_proj, layer.attn.proj, layer.mlp.fc2):
+            replace(module, "mx", _vision_forward)
+        replace(layer.mlp.fc1, "w4a16" if recipe == "online" else "mx", _vision_forward)
+    return counts
