@@ -2,7 +2,7 @@
 
 RL training of `meta-models/Muse-Glimmer-1.5-30B` on Megatron with zero KL against the SGLang rollout. Weights and gradients stay in BF16. For `nvfp4` and `mxfp8`, `install_precision` replaces the forward of each quantized layer with the rollout's arithmetic. There is no PR or issue for this work yet.
 
-**Status, 31 December 2026:** setup, serve and the batch-invariance check ran as written in a clean container on the 31 December nightly. The benchmark and the Miles trainer commands are queued on the same image.
+**Status, 31 December 2026:** the setup, serve, check, benchmark and trainer scoring commands ran as written in clean containers on the 31 December nightly.
 
 **Pipeline:** SGLang rollout with FP32 log-probabilities → packed replay in Miles → KL check → loss, backward and optimizer step → BF16 weight sync → SGLang repacks to NVFP4 or MXFP8.
 
@@ -23,7 +23,7 @@ W4A16 means NVFP4 weights with BF16 activations. The layer formats of each recip
 
 ## Results
 
-One host with B300 SXM6 GPUs. `nvfp4` and `mxfp8` KL was measured on the image in section 1. BF16 KL and the step times were measured on the 15 December nightly with FlashInfer 0.7.7, and reruns are queued.
+One host with B300 SXM6 GPUs. KL was measured on the image in section 1 for all three recipes. The 264-position BF16 replay and the step times were measured on the 15 December nightly with FlashInfer 0.7.7.
 
 ### KL against the rollout
 
