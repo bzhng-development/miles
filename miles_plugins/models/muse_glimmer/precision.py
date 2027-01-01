@@ -1,5 +1,7 @@
 """Glimmer 1.5 packed activation and KV reference for trainer and conversion checks."""
 
+import copy
+
 import torch
 import torch.distributed as dist
 
@@ -234,10 +236,77 @@ def _embedding_forward(module):
     return forward
 
 
+def _rotary_factors(positions, dim, base):
+    frequency = 1.0 / base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=positions.device) / dim)
+    phase = torch.outer(positions.float(), frequency).unsqueeze(1)
+    return phase.cos(), phase.sin()
+
+
+class _NormRope(torch.autograd.Function):
+    """SGLang's fused Q/K RMSNorm and RoPE kernel, which the rollout also runs, with the exact gradient."""
+
+    @staticmethod
+    def forward(ctx, query, key, positions, eps, base, rotate):
+        from sglang.kernels.ops.attention.fused_qknorm_rope import fused_qk_norm_rope
+
+        heads, dim = query.size(1), query.size(2)
+        ctx.eps, ctx.base, ctx.rotate = eps, base, rotate
+        ctx.save_for_backward(query, key, positions)
+        # The kernel works in place and takes an affine norm. Glimmer's norms have no gain.
+        out = torch.cat((query, key), dim=1)
+        gain = out.new_ones(dim)
+        # NeoX needs a rotated region, so layers without RoPE take the other variant with zero width.
+        fused_qk_norm_rope(
+            out.flatten(1), heads, key.size(1), 0, dim, eps, gain, gain, base, rotate, positions,
+            1.0, 0.0, 0.0, 1.0, rotary_dim=dim if rotate else 0,
+        )  # fmt: skip
+        return out[:, :heads].contiguous(), out[:, heads:].contiguous()
+
+    @staticmethod
+    def backward(ctx, grad_query, grad_key):
+        query, key, positions = ctx.saved_tensors
+        x = torch.cat((query, key), dim=1).float()
+        grad = torch.cat((grad_query, grad_key), dim=1).float()
+        if ctx.rotate:
+            cos, sin = _rotary_factors(positions, x.size(-1), ctx.base)
+            a, b = grad.chunk(2, dim=-1)
+            grad = torch.cat((a * cos + b * sin, b * cos - a * sin), dim=-1)
+        inverse = (x.square().mean(-1, keepdim=True) + ctx.eps).rsqrt()
+        unit = x * inverse
+        grad = (inverse * (grad - unit * (unit * grad).mean(-1, keepdim=True))).to(query.dtype)
+        return grad[:, : query.size(1)], grad[:, query.size(1) :], None, None, None, None
+
+
+class _InRolloutKernel(torch.nn.Identity):
+    """Stands in for a Q or K norm that the fused kernel applies."""
+
+    def __init__(self, rotate):
+        super().__init__()
+        self.rotate = rotate
+
+
+class _PackedPositions:
+    """Token positions inside each packed sequence, computed once per batch."""
+
+    def __init__(self):
+        self.packed = self.positions = None
+
+    def __call__(self, packed_seq_params):
+        if self.packed is not packed_seq_params:
+            offsets = packed_seq_params.cu_seqlens_q
+            if packed_seq_params.cu_seqlens_q_padded is not None:
+                offsets = packed_seq_params.cu_seqlens_q_padded
+            index = torch.arange(int(offsets[-1]), dtype=torch.int32, device=offsets.device)
+            self.positions = index - torch.repeat_interleave(offsets[:-1].int(), offsets.diff())
+            self.packed = packed_seq_params
+        return self.positions
+
+
 class _FullAttention:
     """FlashInfer's batch-invariant causal attention, planned once per packed batch."""
 
-    def __init__(self):
+    def __init__(self, softmax_scale):
+        self.softmax_scale = softmax_scale
         self.wrapper = None
         self.planned = None
 
@@ -257,7 +326,7 @@ class _FullAttention:
                 key.size(1),
                 query.size(2),
                 causal=True,
-                sm_scale=query.size(2) ** -0.5,
+                sm_scale=self.softmax_scale,
                 q_data_type=query.dtype,
                 kv_data_type=key.dtype,
                 o_data_type=query.dtype,
@@ -283,31 +352,35 @@ class _RolloutAttention(torch.autograd.Function):
         return *torch.autograd.grad(out, inputs, grad.view_as(out)), None, None
 
 
-def _rollout_attention_forward(attention, kv_cache_dtype, full_attention):
+def _rollout_attention_forward(attention, norm_rope, kv_cache_dtype, full_attention):
     # The class forward, so that a second install replaces the first one.
     forward = type(attention).forward.__get__(attention)
 
-    def attend_stored(query, key, value, *args, packed_seq_params=None, **kwargs):
-        key, value = (kv_for_attention(x, kv_cache_dtype) for x in (key, value))
+    def attend_normalized(query, key, value, *args, packed_seq_params=None, **kwargs):
+        if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
+            raise NotImplementedError("Glimmer rollout attention needs packed THD batches")
 
         def attend(q, k, v):
             return forward(q, k, v, *args, packed_seq_params=packed_seq_params, **kwargs)
 
-        if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
-            raise NotImplementedError("Glimmer full-attention layers need packed THD batches")
+        query, key = norm_rope(query, key, packed_seq_params)
+        if full_attention is None:
+            return attend(query, key, value)
+        key, value = (kv_for_attention(x, kv_cache_dtype) for x in (key, value))
 
         def rollout(q, k, v):
             return full_attention(packed_seq_params, q, k, v)
 
         return _RolloutAttention.apply(query, key, value, rollout, attend)
 
-    return attend_stored
+    return attend_normalized
 
 
 def install_rollout_attention(model, kv_cache_dtype: str = "auto") -> None:
     """Attend as SGLang does with this --kv-cache-dtype.
 
-    Full-attention layers use the rollout's FlashInfer kernel and KV cache dtype.
+    Every layer normalizes and rotates Q and K with SGLang's fused kernel.
+    Full-attention layers then use the rollout's FlashInfer kernel and KV cache dtype.
     Sliding-window layers keep FlashAttention 4 and BF16, so a quantized rollout
     cache needs --kv-cache-dtype-skip-layers sliding_window.
     """
@@ -318,11 +391,32 @@ def install_rollout_attention(model, kv_cache_dtype: str = "auto") -> None:
     config = model.config
     if config.context_parallel_size != 1:
         raise NotImplementedError("Glimmer rollout attention does not support context parallelism")
-    full_attention = _FullAttention()
+    if config.qk_scale_factor is not None:
+        raise ValueError("Glimmer rollout attention expects the query scale in softmax_scale")
+    full_attention, positions = _FullAttention(config.softmax_scale), _PackedPositions()
+    # The kernel rotates Q and K, so Megatron must not. Checkpoint export still reads the model's own config.
+    unrotated = copy.copy(config)
+    unrotated.no_rope_freq = [1] * config.num_layers
+
+    def norm_rope_for(rotate):
+        def norm_rope(query, key, packed_seq_params):
+            return _NormRope.apply(
+                query, key, positions(packed_seq_params), config.layernorm_epsilon, model.rotary_base, rotate
+            )
+
+        return norm_rope
+
     for layer in model.decoder.layers:
-        attention = layer.self_attention.core_attention
-        if not is_layer_window_attention(config.window_size, config.window_attn_skip_freq, layer.layer_number):
-            attention.forward = _rollout_attention_forward(attention, kv_cache_dtype, full_attention)
+        host, number = layer.self_attention, layer.layer_number
+        if not isinstance(host.q_layernorm, _InRolloutKernel):
+            rotate = not (config.no_rope_freq and config.no_rope_freq[number - 1])
+            host.q_layernorm, host.k_layernorm = _InRolloutKernel(rotate), _InRolloutKernel(rotate)
+            host.config = unrotated
+        attention = host.core_attention
+        windowed = is_layer_window_attention(config.window_size, config.window_attn_skip_freq, number)
+        attention.forward = _rollout_attention_forward(
+            attention, norm_rope_for(host.q_layernorm.rotate), kv_cache_dtype, None if windowed else full_attention
+        )
 
 
 def install_precision(model, recipe: str) -> dict[str, int]:

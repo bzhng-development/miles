@@ -59,6 +59,10 @@ def muse_glimmer_model_provider(pre_process=True, post_process=True, vp_stage=No
     config.transformer.flash_attention_version = args.backend.flash_attention_version
     config.transformer.batch_invariant_mode = args.backend.batch_invariant_mode
     config.transformer.batch_invariant_backend = args.backend.batch_invariant_backend
+    if config.transformer.batch_invariant_mode and config.transformer.qk_scale_factor is not None:
+        # The rollout scales the attention logits once, so the query is not rounded twice.
+        config.transformer.softmax_scale *= config.transformer.qk_scale_factor
+        config.transformer.qk_scale_factor = None
     config.finalize()
     builder = config.get_builder_cls()(config)
     model = builder.build_model(
@@ -71,6 +75,8 @@ def muse_glimmer_model_provider(pre_process=True, post_process=True, vp_stage=No
     if config.transformer.batch_invariant_mode:
         from miles_plugins.models.muse_glimmer.precision import install_rollout_attention
 
+        # Only the builder config carries it, and the rollout kernel computes its own angles.
+        model.rotary_base = config.rotary_base
         install_rollout_attention(model)
     _wrap_bridge_forward(model)
     return model
