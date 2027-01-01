@@ -2,7 +2,7 @@
 
 RL training of `meta-models/Muse-Glimmer-1.5-30B` on Megatron with zero KL against the SGLang rollout. Weights and gradients stay in BF16. For `nvfp4` and `mxfp8`, `install_precision` replaces the forward of each quantized layer with the rollout's arithmetic. There is no PR or issue for this work yet.
 
-**Status, 31 December 2026:** the serve, check, benchmark and trainer scoring commands ran as written on the 31 December nightly with the commits pinned below. The setup ran as written on an earlier commit of this branch. The commits since then change no compiled code.
+**Status, 1 January 2027:** the serve, check, benchmark and trainer scoring commands ran as written on the 31 December nightly with the commits pinned below. The setup ran as written on an earlier commit of this branch. For these commits the checkouts were updated and FlashInfer was reinstalled.
 
 **Pipeline:** SGLang rollout with FP32 log-probabilities → packed replay in Miles → KL check → loss, backward and optimizer step → BF16 weight sync → SGLang repacks to NVFP4 or MXFP8.
 
@@ -20,6 +20,7 @@ W4A16 means NVFP4 weights with BF16 activations. The layer formats of each recip
 
 - **Packing:** the current BF16 weights are packed in every forward, so there is no second weight copy to keep in sync.
 - **Gradients:** straight-through estimator. The backward GEMMs use the dequantized activations and weights from the forward.
+- **Log-softmax:** the FP32 true-on-policy loss calls FlashInfer's `log_softmax(..., batch_invariant=True)`, the same kernel as the rollout, with the exact gradient. This applies to all three recipes.
 
 ## Results
 
@@ -42,7 +43,7 @@ The trainer replays the sampled tokens. Its FP32 log-probabilities over the full
 | The same 48 samples, trainer with the weights from before the step (control) | 3,069 of 3,072 differ | 3,072 of 3,072 differ | 3,070 of 3,072 differ |
 | Decoder LoRA | Supported. KL was last checked before the global layers moved to FlashInfer | Not supported | Not supported |
 
-SGLang and Miles call the same FlashInfer GEMMs and attention. A KL of 0 therefore validates packing, scales and model code, but it is not an independent check of those kernels.
+SGLang and Miles call the same FlashInfer GEMMs, attention and log-softmax. A KL of 0 therefore validates packing, scales and model code, but it is not an independent check of those kernels. RMSNorm is separate on each side: Transformer Engine in the trainer and FlashInfer's fused kernel in the rollout.
 
 ### BF16 step time
 
@@ -69,11 +70,11 @@ This was a small functional test. Each task is two saved screenshots, and each a
 | --- | --- |
 | Docker image | `radixark/miles:dev-202612311231` |
 | Image digest | `sha256:c6039da3211f20743ac41834b31a2b37050011749c0076daaf46acc6dc37e828` |
-| Miles | `2b91d540b1c348d3b68f3b63b3e6052b0031e854` |
+| Miles | `380a5d3d9e7dfe79349f2d400a44a768038f111b` |
 | Megatron-Bridge | `7ec93daf3a741398b2b74901e3bfab01bd210b44` |
 | Megatron-LM | `935fd60fc6234ab98c92437e20f91296e3be5e6a`, the Bridge submodule |
-| SGLang | `c57b55011916cf29dddd95217de699efbcd5511c` |
-| FlashInfer | `733c30240b630fc63d6d0beaca2eb9250a14863b`, based on v0.7.8.post1 |
+| SGLang | `b1a8e260b7e60b2b2f2341b133f61b9d7e9fb4fb` |
+| FlashInfer | `012a6d6145c2f8a7403769801854f2a92c8751f1`, based on v0.7.8.post1 |
 | Transformer Engine / Transformers | 2.22.0 / 5.23.0 |
 | Runtime | Python 3.12.16, Torch 2.15.0+cu134, CUDA 13.4 |
 | Checkpoint revision | `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` |
@@ -97,7 +98,7 @@ set -euo pipefail
 export REPRO=/repro
 export P=/opt/sglang/bin/python3
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/miles.git "$REPRO/miles"
-git -C "$REPRO/miles" checkout --detach 2b91d540b1c348d3b68f3b63b3e6052b0031e854
+git -C "$REPRO/miles" checkout --detach 380a5d3d9e7dfe79349f2d400a44a768038f111b
 git clone --filter=blob:none --no-checkout https://github.com/bzhng-development/Megatron-Bridge.git "$REPRO/bridge"
 git -C "$REPRO/bridge" checkout --detach 7ec93daf3a741398b2b74901e3bfab01bd210b44
 git -C "$REPRO/bridge" submodule update --init --depth 1 3rdparty/Megatron-LM
@@ -137,6 +138,7 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.module import Float16Module
 from miles.backends.megatron_utils.checkpoint import _load_checkpoint_hf
 from miles.backends.megatron_utils.parallel import get_packed_seq_params
+from miles.backends.training_utils.loss.hub.math_utils import compute_log_probs
 from miles_plugins.models.muse_glimmer import MODEL_PROVIDER
 from miles_plugins.models.muse_glimmer.precision import install_precision, install_rollout_attention
 from miles_plugins.models.muse_glimmer.provider import muse_glimmer_model_provider
@@ -198,8 +200,10 @@ for pack in zip(rows[::2], rows[1::2]):
         logits = model(input_ids=tokens, position_ids=None, attention_mask=None, labels=None, loss_mask=mask,
                        packed_seq_params=get_packed_seq_params(packed, args), fp32_output=False)
     for row, span in zip(pack, spans):
-        scores = torch.log_softmax(logits[0, span, : config.vocab_size].float(), dim=-1)
-        chosen = scores.gather(1, torch.tensor(row["output"], device="cuda")[:, None])[:, 0].cpu()
+        chosen = compute_log_probs(
+            logits[0, span].float(), torch.tensor(row["output"], device="cuda"), None,
+            true_on_policy_mode=True, vocab_size=config.vocab_size,
+        ).cpu()
         different += int((chosen != torch.tensor(row["logprobs"], dtype=torch.float32)).sum())
         total += len(row["output"])
 print(f"{recipe}: {different} of {total} log probabilities differ")
@@ -228,7 +232,7 @@ cd "$REPRO/miles"
   tests/fast/miles_plugins/models/test_muse_glimmer_kv_cache.py
 ```
 
-26 tests pass on CPU.
+26 tests pass on CPU. The log-softmax gradient test needs a GPU. It is skipped there and passes on B300.
 
 ## 5. Launch flags for BF16 training
 
