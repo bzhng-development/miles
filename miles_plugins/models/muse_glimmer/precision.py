@@ -268,6 +268,8 @@ def _scaled_linear(x, weight, bias, kind):
     if bias is not None and not bias.numel():
         # Transformer Engine keeps an empty tensor when bias is disabled.
         bias = None
+    if kind == "nv" and bias is not None:
+        raise ValueError("NVFP4 text projections have no bias")
     if not x.numel():
         return torch.nn.functional.linear(x, weight, bias)
     peak = None if kind == "mx" else shared_amax(weight.detach(), rowwise=False)

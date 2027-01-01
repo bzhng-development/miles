@@ -131,3 +131,14 @@ def test_nvfp4_rejects_mlp_bias_before_installation():
     with pytest.raises(ValueError, match="bias"):
         install_precision(model, "nvfp4")
     assert [module.forward for module in model.modules()] == original
+
+
+def test_empty_nvfp4_projection_checks_bias_before_taking_the_empty_path():
+    x = torch.empty(0, 32, dtype=torch.bfloat16)
+    weight = torch.ones(8, 32, dtype=x.dtype)
+    with pytest.raises(ValueError, match="bias"):
+        _scaled_linear(x, weight, torch.ones(8, dtype=x.dtype), "nv")
+    placeholder = torch.empty(0, dtype=x.dtype)
+    assert _scaled_linear(x, weight, placeholder, "nv").shape == (0, 8)
+    for kind in ("mx", "w4a16"):
+        assert _scaled_linear(x, weight, torch.ones(8, dtype=x.dtype), kind).shape == (0, 8)
