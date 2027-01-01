@@ -5,6 +5,9 @@ import copy
 import torch
 import torch.distributed as dist
 
+_NVFP4_MAX = 448.0 * 6.0
+_FP32_MAX = torch.finfo(torch.float32).max
+
 
 def shared_amax(x: torch.Tensor, *, rowwise: bool, process_group=None) -> torch.Tensor:
     """Reduce across the K partitions only. Replicated rows need no collective."""
@@ -27,10 +30,12 @@ def _global_scales(x, mode, scale, process_group):
             raise ValueError("Supply either the shared peak or the reduction group")
         if scale is None:
             scale = shared_amax(x, rowwise=mode == "per_token", process_group=process_group)
-        peak = scale.reshape(-1).clamp_min(1.0e-12)
+        peak = scale.reshape(-1)
+        if mode == "weight":
+            peak = peak.clamp_min(1.0e-12)
         # Tensor/Tensor division avoids a rounded reciprocal times 2688 on CUDA.
-        encode = torch.div(torch.full_like(peak, 2688.0), peak)
-        return encode, torch.reciprocal(encode)
+        encode = torch.div(torch.full_like(peak, _NVFP4_MAX), peak).clamp_max(_FP32_MAX)
+        return encode, encode.reciprocal()
     if process_group is not None:
         raise ValueError("Only dynamically scaled inputs reduce their maxima")
     if mode == "unit" and scale is None:
@@ -58,6 +63,7 @@ def nvfp4_pack(x: torch.Tensor, *, mode: str, scale: torch.Tensor | None = None,
 
     For static activations, scale is the checkpoint's decode scale. For per-token
     activations or weights it can be a previously reduced FP32 maximum.
+    CUDA projections use the same FlashInfer quantizers as the rollout.
     """
     if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.size(1) or x.size(1) % 16:
         raise ValueError("Glimmer FP4 requires a BF16 matrix with 16-wide blocks")
@@ -66,11 +72,28 @@ def nvfp4_pack(x: torch.Tensor, *, mode: str, scale: torch.Tensor | None = None,
         scale.dtype != torch.float32 or scale.device != x.device or scale.numel() != (m if mode == "per_token" else 1)
     ):
         raise ValueError("Invalid Glimmer FP32 scale layout")
+    if x.is_cuda and mode == "per_token" and scale is None and process_group is None:
+        from flashinfer import SfLayout, nvfp4_quantize
+
+        codes, blocks, decode = nvfp4_quantize(
+            x, 1.0 / _NVFP4_MAX, sfLayout=SfLayout.layout_linear, per_token_activation=True, batch_invariant=True
+        )
+        return codes, blocks.view(torch.float8_e4m3fn), decode
+
     encode, decode = _global_scales(x, mode, scale, process_group)
+    if x.is_cuda and mode == "weight":
+        from flashinfer import SfLayout, nvfp4_quantize
+
+        codes, blocks = nvfp4_quantize(x, encode, sfLayout=SfLayout.layout_linear, batch_invariant=True)
+        return codes, blocks.view(torch.float8_e4m3fn), decode
+
+    # CPU checks and K-sharded rows with a supplied maximum follow FlashInfer's
+    # scale chain. A small block can round to zero even when its row is nonzero.
     tiles = x.float().reshape(m, k // 16, 16)
     unrounded = tiles.abs().amax(dim=-1) * (encode[:, None] * (1.0 / 6.0))
-    blocks = unrounded.clamp(min=2**-9, max=448.0).to(torch.float8_e4m3fn)
-    inv = (blocks.float() * decode[:, None]).reciprocal()
+    floor = 2**-9 if mode in ("unit", "static") else 0.0
+    blocks = unrounded.clamp(min=floor, max=448.0).to(torch.float8_e4m3fn)
+    inv = (torch.ones_like(unrounded) / (blocks.float() * decode[:, None])).clamp_max(_FP32_MAX)
     packed = _pack_e2m1((tiles * inv[..., None]).reshape(m, k))
     return packed, blocks, decode
 
@@ -125,10 +148,10 @@ def kv_for_attention(x: torch.Tensor, kv_cache_dtype: str) -> torch.Tensor:
 
 
 def _mxfp8_pack(x: torch.Tensor):
-    from miles.utils.mxfp8 import mxfp8_quantize
+    from flashinfer import mxfp8_quantize
 
-    codes, scales = mxfp8_quantize(x)
-    return codes.view(torch.float8_e4m3fn).contiguous(), scales.view(torch.uint8).reshape(x.size(0), -1).contiguous()
+    codes, scales = mxfp8_quantize(x, is_sf_swizzled_layout=False, batch_invariant=True)
+    return codes, scales.view(x.size(0), x.size(1) // 32)
 
 
 def _mxfp8_unpack(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -157,42 +180,58 @@ class _ScaledLinear(torch.autograd.Function):
         flat = x.reshape(-1, x.size(-1)).contiguous()
         weight = weight.contiguous()
         if kind == "mx":
-            w, ws = _mxfp8_pack(weight)
-            a, xs = _mxfp8_pack(flat)
-            xq, wq = _mxfp8_unpack(a, xs), _mxfp8_unpack(w, ws)
+            lhs = _mxfp8_pack(flat)
+            rhs = _mxfp8_pack(weight)
+            a, xs = lhs
+            w, ws = rhs
             out = flashinfer.mm_mxfp8(
-                a, w.t(), _interleave(xs), _interleave(ws), out_dtype=torch.float32, batch_invariant=True
+                a,
+                w.t(),
+                _interleave(xs),
+                _interleave(ws),
+                out_dtype=x.dtype if bias is None else torch.float32,
+                batch_invariant=True,
             )
             # The bias joins the FP32 sum before the only rounding.
-            out = (out if bias is None else out + bias).to(x.dtype)
+            if bias is not None:
+                out = (out + bias).to(x.dtype)
         else:
-            w, ws, wi = nvfp4_pack(weight, mode="weight", scale=peak)
-            wq = nvfp4_unpack(w, ws, wi)
+            rhs = nvfp4_pack(weight, mode="weight", scale=peak)
             if kind == "nv":
                 if bias is not None:
                     raise ValueError("NVFP4 text projections have no bias")
-                a, xs, xi = nvfp4_pack(flat, mode="per_token")
-                xq = nvfp4_unpack(a, xs, xi)
+                lhs = nvfp4_pack(flat, mode="per_token")
+                a, xs, xi = lhs
+                w, ws, wi = rhs
                 out = flashinfer.mm_fp4(
                     a, w.t(), _interleave(xs), _interleave(ws), alpha=xi * wi, out_dtype=x.dtype, batch_invariant=True
                 )
             else:
-                xq = flat
+                lhs = (flat,)
+                wq = nvfp4_unpack(*rhs)
                 out = flashinfer.mm_bf16(flat, wq.t(), bias=bias, backend="auto", batch_invariant=True)
-        if any(ctx.needs_input_grad[:3]):
-            ctx.save_for_backward(xq, wq)
-        ctx.has_bias = bias is not None
+        # Keep packed operands until their gradient GEMMs. Frozen weights need
+        # only the right operand. W4A16 still uses BF16 weights in its forward.
+        need_x, need_w = ctx.needs_input_grad[:2]
+        ctx.save_for_backward(*(lhs if need_w else ()), *(rhs if need_x else ()))
+        ctx.lhs_count = len(lhs) if need_w else 0
+        ctx.kind = kind
         ctx.shape = x.shape
         return out.view(*x.shape[:-1], out.size(-1))
 
     @staticmethod
     def backward(ctx, grad):
-        xq, wq = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        lhs, rhs = saved[: ctx.lhs_count], saved[ctx.lhs_count :]
+        unpack = _mxfp8_unpack if ctx.kind == "mx" else nvfp4_unpack
         flat = grad.reshape(-1, grad.size(-1))
         need_x, need_w, need_b = ctx.needs_input_grad[:3]
-        dx = (flat @ wq).view(ctx.shape) if need_x else None
-        dw = flat.t() @ xq if need_w else None
-        db = flat.sum(0) if need_b and ctx.has_bias else None
+        dx = (flat @ unpack(*rhs)).view(ctx.shape) if need_x else None
+        dw = None
+        if need_w:
+            xq = lhs[0] if ctx.kind == "w4a16" else unpack(*lhs)
+            dw = flat.t() @ xq
+        db = flat.sum(0) if need_b else None
         return dx, dw, db, None, None
 
 
@@ -200,6 +239,8 @@ def _scaled_linear(x, weight, bias, kind):
     if bias is not None and not bias.numel():
         # Transformer Engine keeps an empty tensor when bias is disabled.
         bias = None
+    if not x.numel():
+        return torch.nn.functional.linear(x, weight, bias)
     peak = None if kind == "mx" else shared_amax(weight.detach(), rowwise=False)
     return _ScaledLinear.apply(x, weight, bias, kind, peak)
 
