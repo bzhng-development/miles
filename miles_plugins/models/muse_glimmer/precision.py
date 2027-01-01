@@ -648,6 +648,8 @@ def install_precision(model, recipe: str) -> dict[str, int]:
     def replace(module, kind, forward, attribute="forward"):
         if module.weight.dtype != torch.bfloat16:
             raise TypeError(f"Expected BF16 Glimmer weights, got {module.weight.dtype}")
+        if kind == "nv" and module.bias is not None and module.bias.numel():
+            raise ValueError("NVFP4 text projections have no bias")
         updates.append((module, attribute, forward))
         counts[kind] += 1
 

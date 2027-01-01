@@ -84,8 +84,8 @@ def _tiny_model():
         layer.self_attention.linear_qkv = nn.Linear(32, 96)
         layer.self_attention.linear_proj = nn.Linear(32, 32)
         layer.mlp = nn.Module()
-        layer.mlp.linear_fc1 = nn.Linear(32, 64)
-        layer.mlp.linear_fc2 = nn.Linear(64, 32)
+        layer.mlp.linear_fc1 = nn.Linear(32, 64, bias=False)
+        layer.mlp.linear_fc2 = nn.Linear(64, 32, bias=False)
     model.vision_tower = nn.Module()
     model.vision_tower.layers = nn.ModuleList()
     return model.bfloat16()
@@ -121,3 +121,13 @@ def test_cannot_mix_recipes_or_silently_substitute_fp4():
     assert out.shape == (2, 0, 32)
     out.sum().backward()
     assert emb.weight.grad is not None and not emb.weight.grad.any()
+
+
+def test_nvfp4_rejects_mlp_bias_before_installation():
+    model = _tiny_model()
+    last = model.decoder.layers[-1].mlp.linear_fc2
+    last.bias = torch.nn.Parameter(last.weight.new_zeros(last.out_features))
+    original = [module.forward for module in model.modules()]
+    with pytest.raises(ValueError, match="bias"):
+        install_precision(model, "nvfp4")
+    assert [module.forward for module in model.modules()] == original
