@@ -350,40 +350,128 @@ class _InRolloutKernel(torch.nn.Identity):
         self.rotate = rotate
 
 
+def _boundaries(offsets):
+    if offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Glimmer packed boundaries must be an integer vector")
+    values = offsets.tolist()
+    if not values or values[0] != 0 or any(a > b for a, b in zip(values[:-1], values[1:], strict=True)):
+        raise ValueError("Invalid Glimmer packed boundaries")
+    return values
+
+
+class _PackedBatch:
+    """Snapshot one self-attention layout. Remove padding before either kernel sees the tokens."""
+
+    def __init__(self, packed, tokens, device):
+        q, k = packed.cu_seqlens_q, packed.cu_seqlens_kv
+        qp, kp = packed.cu_seqlens_q_padded, packed.cu_seqlens_kv_padded
+        logical = _boundaries(q)
+        if k is not None and k is not q and _boundaries(k) != logical:
+            raise ValueError("Glimmer self-attention requires matching Q and KV lengths")
+        padded = qp if qp is not None else kp
+        physical = _boundaries(padded) if padded is not None else logical
+        if kp is not None and kp is not padded and _boundaries(kp) != physical:
+            raise ValueError("Glimmer self-attention requires matching Q and KV padding")
+        if len(physical) != len(logical) or physical[-1] > tokens:
+            raise ValueError("Packed boundaries do not match the Glimmer QKV storage")
+        if physical[-1] < tokens and packed.total_tokens != tokens:
+            raise ValueError("Trailing tokens must be accounted for by the packed layout")
+        lengths = [b - a for a, b in zip(logical[:-1], logical[1:], strict=True)]
+        if any(n > b - a for n, a, b in zip(lengths, physical[:-1], physical[1:], strict=True)):
+            raise ValueError("Glimmer padding overlaps the next sequence")
+
+        # Drop zero-length samples too. No token refers to them and some kernels require positive lengths.
+        ends = [0] + [end for end, length in zip(logical[1:], lengths, strict=True) if length]
+        bounds = torch.tensor(ends, device=device, dtype=torch.int32)
+        indices = torch.arange(ends[-1], device=device, dtype=torch.int32)
+        segments = torch.bucketize(indices, bounds[1:], right=True)
+        self.positions = indices - bounds[segments]
+        self.keep = None
+        if physical != logical or physical[-1] != tokens:
+            starts = [p for p, length in zip(physical[:-1], lengths, strict=True) if length]
+            self.keep = self.positions.long() + torch.tensor(starts, device=device, dtype=torch.long)[segments]
+        self.tokens = tokens
+        self.factors = {}
+        # The caller can refill its descriptors before backward. FA4 and FlashInfer must retain this snapshot.
+        self.params = copy.copy(packed)
+        self.params.cu_seqlens_q = self.params.cu_seqlens_kv = bounds
+        self.params.cu_seqlens_q_padded = self.params.cu_seqlens_kv_padded = None
+        self.params.max_seqlen_q = self.params.max_seqlen_kv = max(lengths, default=0)
+        self.params.total_tokens = ends[-1]
+        self.params.pad_between_seqs = False
+        self.params.seq_idx = None
+        if hasattr(packed, "cu_seqlens_host"):  # config-access-exempt: Miles extends MCore's packed batch type
+            self.params.cu_seqlens_host = tuple(ends)
+
+    def compact(self, x):
+        return x if self.keep is None else x.index_select(0, self.keep)
+
+    def restore(self, x):
+        if self.keep is None:
+            return x
+        out = x.new_zeros(self.tokens, *x.shape[1:])
+        return out.index_copy_(0, self.keep, x)
+
+    def rotation(self, dim, base):
+        from sglang.kernels.ops.attention.fused_qknorm_rope import neox_rope_factors
+
+        if (dim, base) not in self.factors:
+            self.factors[dim, base] = neox_rope_factors(self.positions, dim, base)
+        return self.factors[dim, base]
+
+
 class _PackedPositions:
-    """Token positions inside each packed sequence, computed once per batch."""
+    """Share one layout between layers while the caller's offset tensors remain unchanged."""
 
     def __init__(self):
-        self.packed = self.positions = None
+        self.packed = self.cache_key = self.batch = None
 
-    def __call__(self, packed_seq_params):
-        if self.packed is not packed_seq_params:
-            offsets = packed_seq_params.cu_seqlens_q
-            if packed_seq_params.cu_seqlens_q_padded is not None:
-                offsets = packed_seq_params.cu_seqlens_q_padded
-            index = torch.arange(int(offsets[-1]), dtype=torch.int32, device=offsets.device)
-            self.positions = index - torch.repeat_interleave(offsets[:-1].int(), offsets.diff())
-            self.packed = packed_seq_params
-        return self.positions
+    def __call__(self, packed, tokens, device):
+        offsets = (packed.cu_seqlens_q, packed.cu_seqlens_kv, packed.cu_seqlens_q_padded, packed.cu_seqlens_kv_padded)
+        # Inference tensors have no version counters, so never cache by their identity.
+        tracked = all(x is None or not x.is_inference() for x in offsets)
+        key = (
+            (tokens, device, tuple((id(x), x._version) if x is not None else None for x in offsets))
+            if tracked
+            else None
+        )
+        if not tracked or self.packed is not packed or self.cache_key != key:
+            batch = _PackedBatch(packed, tokens, device)
+            self.packed, self.cache_key, self.batch = packed, key, batch
+            self.offsets = offsets  # Retain tensors so their IDs cannot be recycled.
+        return self.batch
 
 
 class _FullAttention:
-    """FlashInfer's batch-invariant causal attention, planned once per packed batch."""
+    """Plan FlashInfer for the exact compact layout, device, head geometry and dtypes."""
 
     def __init__(self, softmax_scale):
         self.softmax_scale = softmax_scale
-        self.wrapper = None
-        self.planned = None
+        self.device = self.wrapper = self.planned = None
 
-    def __call__(self, packed_seq_params, query, key, value):
-        if self.wrapper is None:
-            from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
+    def _new_wrapper(self, device):
+        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
 
-            # The size FlashInfer recommends. It bounds split-KV parallelism, never bits.
-            workspace = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=query.device)
-            self.wrapper = BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD", batch_invariant=True)
-        if self.planned is not packed_seq_params:
-            offsets = packed_seq_params.cu_seqlens_q.int()
+        workspace = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+        return BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD", batch_invariant=True)
+
+    def __call__(self, batch, query, key, value):
+        if self.device != query.device:
+            self.wrapper = self._new_wrapper(query.device)
+            self.device, self.planned = query.device, None
+        signature = (
+            batch,
+            query.shape,
+            key.shape,
+            value.shape,
+            query.dtype,
+            key.dtype,
+            value.dtype,
+            self.softmax_scale,
+        )
+        if self.planned != signature:
+            offsets = batch.params.cu_seqlens_q
+            self.planned = None
             self.wrapper.plan(
                 offsets,
                 offsets,
@@ -396,7 +484,7 @@ class _FullAttention:
                 kv_data_type=key.dtype,
                 o_data_type=query.dtype,
             )
-            self.planned = packed_seq_params
+            self.planned = signature
         return self.wrapper.run(query, key, value)
 
 
@@ -417,26 +505,34 @@ class _RolloutAttention(torch.autograd.Function):
         return *torch.autograd.grad(out, inputs, grad.view_as(out)), None, None
 
 
-def _rollout_attention_forward(attention, norm_rope, kv_cache_dtype, full_attention):
-    # The class forward, so that a second install replaces the first one.
+def _rollout_attention_forward(attention, positions, norm_rope, kv_cache_dtype, full_attention):
+    # Reinstalling a KV recipe must replace the previous wrapper.
     forward = type(attention).forward.__get__(attention)
 
     def attend_normalized(query, key, value, *args, packed_seq_params=None, **kwargs):
         if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
             raise NotImplementedError("Glimmer rollout attention needs packed THD batches")
+        if key.shape != value.shape or key.ndim != 3 or query.size(0) != key.size(0) or query.size(2) != key.size(2):
+            raise ValueError("Mismatched Glimmer QKV shapes")
+        if not (query.device == key.device == value.device and query.dtype == key.dtype == value.dtype):
+            raise ValueError("Glimmer QKV must use one device and dtype")
+        batch = positions(packed_seq_params, query.size(0), query.device)
+        query, key, value = map(batch.compact, (query, key, value))
+        if not query.size(0):
+            return batch.restore((query + key.sum() + value.sum()).flatten(1))
 
         def attend(q, k, v):
-            return forward(q, k, v, *args, packed_seq_params=packed_seq_params, **kwargs)
+            return forward(q, k, v, *args, packed_seq_params=batch.params, **kwargs)
 
-        query, key = norm_rope(query, key, packed_seq_params)
+        query, key = norm_rope(query, key, batch)
         if full_attention is None:
-            return attend(query, key, value)
+            return batch.restore(attend(query, key, value))
         key, value = (kv_for_attention(x, kv_cache_dtype) for x in (key, value))
 
         def rollout(q, k, v):
-            return full_attention(packed_seq_params, q, k, v)
+            return full_attention(batch, q, k, v)
 
-        return _RolloutAttention.apply(query, key, value, rollout, attend)
+        return batch.restore(_RolloutAttention.apply(query, key, value, rollout, attend))
 
     return attend_normalized
 
@@ -464,9 +560,10 @@ def install_rollout_attention(model, kv_cache_dtype: str = "auto") -> None:
     unrotated.no_rope_freq = [1] * config.num_layers
 
     def norm_rope_for(rotate):
-        def norm_rope(query, key, packed_seq_params):
+        def norm_rope(query, key, batch):
+            factors = batch.rotation(query.size(2), model.rotary_base) if rotate else None
             return _NormRope.apply(
-                query, key, positions(packed_seq_params), config.layernorm_epsilon, model.rotary_base, rotate
+                query, key, batch.positions, config.layernorm_epsilon, model.rotary_base, rotate, factors
             )
 
         return norm_rope
@@ -480,7 +577,11 @@ def install_rollout_attention(model, kv_cache_dtype: str = "auto") -> None:
         attention = host.core_attention
         windowed = is_layer_window_attention(config.window_size, config.window_attn_skip_freq, number)
         attention.forward = _rollout_attention_forward(
-            attention, norm_rope_for(host.q_layernorm.rotate), kv_cache_dtype, None if windowed else full_attention
+            attention,
+            positions,
+            norm_rope_for(host.q_layernorm.rotate),
+            kv_cache_dtype,
+            None if windowed else full_attention,
         )
 
 
