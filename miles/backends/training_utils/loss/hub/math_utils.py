@@ -278,6 +278,29 @@ def compute_policy_loss(
     return pg_losses, clipfrac
 
 
+class _RolloutLogSoftmax(torch.autograd.Function):
+    """FlashInfer's batch-invariant log-softmax, which the SGLang rollout also runs, with the exact gradient."""
+
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor) -> torch.Tensor:
+        from flashinfer.sampling import log_softmax
+
+        log_probs = log_softmax(logits.contiguous(), batch_invariant=True)
+        ctx.save_for_backward(log_probs)
+        return log_probs
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        (log_probs,) = ctx.saved_tensors
+        return grad - log_probs.exp() * grad.sum(dim=-1, keepdim=True)
+
+
+def _true_on_policy_log_softmax(logits: torch.Tensor) -> torch.Tensor:
+    if logits.is_cuda and logits.dtype == torch.float32:
+        return _RolloutLogSoftmax.apply(logits)
+    return torch.log_softmax(logits, dim=-1)
+
+
 def compute_log_probs(
     logits: torch.Tensor,
     tokens: torch.Tensor,
@@ -291,7 +314,7 @@ def compute_log_probs(
     logits = _apply_sampling_mask(logits, sampling_mask, inplace=not true_on_policy_mode)
     if true_on_policy_mode:
         full_logits = _gather_true_on_policy_full_logits(logits, process_group, vocab_size=vocab_size)
-        log_probs = torch.log_softmax(full_logits, dim=-1)
+        log_probs = _true_on_policy_log_softmax(full_logits)
         return log_probs.gather(dim=-1, index=tokens.unsqueeze(-1)).squeeze(-1)
 
     # [seq, 1]: the shape callers have always received
@@ -447,7 +470,7 @@ def true_on_policy_full_log_probs(
     full_logits = _gather_true_on_policy_full_logits(
         _apply_sampling_mask(logits, sampling_mask), tp_group, vocab_size=vocab_size
     )
-    return torch.log_softmax(full_logits, dim=-1)
+    return _true_on_policy_log_softmax(full_logits)
 
 
 def _split_replicated_loss_gather_grad(
@@ -1201,7 +1224,7 @@ def _calculate_log_probs_and_entropy_true_on_policy(
     for chunk_index, (full_logits_chunk, tokens_chunk) in enumerate(
         zip(full_logits_chunks, tokens_chunks, strict=True)
     ):
-        log_probs_full = torch.log_softmax(full_logits_chunk, dim=-1)
+        log_probs_full = _true_on_policy_log_softmax(full_logits_chunk)
         _maybe_dump_top_logprob_backward("log_probs_full", log_probs_full)
         log_prob_chunks.append(torch.gather(log_probs_full, dim=-1, index=tokens_chunk.unsqueeze(-1)).squeeze(-1))
 
@@ -1210,7 +1233,7 @@ def _calculate_log_probs_and_entropy_true_on_policy(
             entropy_log_probs = (
                 log_probs_full
                 if entropy_logits_chunk is full_logits_chunk
-                else torch.log_softmax(entropy_logits_chunk, dim=-1)
+                else _true_on_policy_log_softmax(entropy_logits_chunk)
             )
             if not entropy_requires_grad:
                 entropy_log_probs = entropy_log_probs.detach()

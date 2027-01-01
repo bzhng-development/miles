@@ -55,3 +55,21 @@ class TestResponsePrecision:
         expected = logits[0, :2].float() / 0.7 if fp32_logprobs else logits[0, :2] * expected_scale
         torch.testing.assert_close(response_logits, expected.to(expected_dtype), rtol=0, atol=0)
         assert response_tokens.tolist() == [1, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer's log-softmax needs a GPU")
+class TestRolloutLogSoftmax:
+    def test_values_ignore_the_batch_and_gradients_match_torch(self) -> None:
+        from miles.backends.training_utils.loss.hub.math_utils import _true_on_policy_log_softmax
+
+        torch.manual_seed(0)
+        logits = (3 * torch.randn(9, 202048, device="cuda")).requires_grad_()
+        weight = torch.randn_like(logits)
+        log_probs = _true_on_policy_log_softmax(logits)
+        (grad,) = torch.autograd.grad((log_probs * weight).sum(), logits)
+        want = torch.log_softmax(logits.detach().double().requires_grad_(), dim=-1)
+        torch.testing.assert_close(log_probs.double(), want, rtol=1e-6, atol=1e-5)
+        expected = weight.double() - want.exp() * weight.double().sum(-1, keepdim=True)
+        torch.testing.assert_close(grad.double(), expected, rtol=1e-5, atol=1e-5)
+        alone = torch.cat([_true_on_policy_log_softmax(row[None].clone()) for row in logits.detach().flip(0)])
+        assert torch.equal(alone.flip(0), log_probs)
