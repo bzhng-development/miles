@@ -206,3 +206,69 @@ def test_rollout_never_ignores_a_mask_or_bias(kind):
     with pytest.raises(ValueError, match="causal|mask|bias|boundaries"):
         run(x, x, x, *args, packed_seq_params=packed, **kwargs)
     assert not recorder.plans
+
+
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+def test_training_after_inference_on_the_same_packed_descriptor(padded, full):
+    # The caller builds ordinary offsets once, before entering inference mode.
+    meta = _metadata(physical=(0, 4, 8) if padded else (0, 2, 5))
+    cache = _PackedPositions()
+    plan = _FullAttention(1.0) if full else None
+    workspaces = []
+
+    def make_wrapper(device):
+        workspaces.append(torch.empty(1, device=device))
+        return _Recorder()
+
+    if full:
+        plan._new_wrapper = make_wrapper
+
+    def scale(q, k, batch):
+        # Like the fused norm, multiplication saves the factors for backward.
+        factors = batch.rotation(128, 500000)[:, None, :1]
+        return q * factors, k * factors
+
+    run = _rollout_attention_forward(_LocalAttention(), cache, scale, "auto", plan)
+    x = torch.arange(meta.total_tokens, dtype=torch.float32).view(-1, 1, 1)
+    with torch.inference_mode():
+        target = run(x, x, x, packed_seq_params=meta)
+        same = run(x, x, x, packed_seq_params=meta)
+        torch.testing.assert_close(same, target)
+    x.requires_grad_()
+    out = run(x, x, x, packed_seq_params=meta)
+    torch.testing.assert_close(out, target)
+    out[6 if padded else 4].sum().backward()
+    expected = torch.zeros_like(x)
+    start = 4 if padded else 2
+    expected[start : start + 3] = 1 / 3
+    torch.testing.assert_close(x.grad, expected)
+    if full:
+        assert len(workspaces) == 2
+        workspaces[-1].zero_()  # A real plan also updates its workspace in place.
+
+
+def test_shared_host_offsets_refilled_without_a_torch_version_bump():
+    meta = _metadata()
+    cache = _PackedPositions()
+    plan = _FullAttention(1.0)
+    recorder = _Recorder()
+    plan._new_wrapper = lambda device: recorder
+    run = _rollout_attention_forward(_LocalAttention(), cache, _identity, "auto", plan)
+    values = torch.arange(8, dtype=torch.float32).view(-1, 1, 1).requires_grad_()
+    first = run(values, values, values, packed_seq_params=meta)
+    original = cache.batch
+    meta.cu_seqlens_q.numpy()[1] = 3
+    second = run(values, values, values, packed_seq_params=meta)
+    assert cache.batch is not original
+    assert cache.batch.positions.tolist() == [0, 1, 2, 0, 1]
+    assert [entry[0] for entry in recorder.plans] == [[0, 2, 5], [0, 3, 5]]
+    assert second[4].item() == 4.0
+    meta.cu_seqlens_q_padded.numpy()[1] = 3
+    third = run(values, values, values, packed_seq_params=meta)
+    assert third[3].item() == 3.0
+    assert third[4].item() == 3.5
+    assert third[5].item() == 0.0
+    # The first graph still has the old boundaries, including its original gap.
+    first[6].sum().backward()
+    torch.testing.assert_close(values.grad.view(-1), torch.tensor([0.0, 0.0, 0.0, 0.0, 1 / 3, 1 / 3, 1 / 3, 0.0]))

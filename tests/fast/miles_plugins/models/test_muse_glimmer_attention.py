@@ -141,7 +141,12 @@ def test_flashinfer_forward_fa4_backward(dtype, lengths, padded):
     runner = _FullAttention(_SCALE)
     cache = _PackedPositions()
     run = _rollout_attention_forward(_TrainerAttention(), cache, lambda q, k, batch: (q, k), dtype, runner)
+    with torch.inference_mode():
+        evaluated = run(*inputs, None, attn_mask_type=AttnMaskType.causal, packed_seq_params=meta)
+        inference_wrapper = runner.wrapper
     out = run(*inputs, None, attn_mask_type=AttnMaskType.causal, packed_seq_params=meta)
+    assert runner.wrapper is not inference_wrapper
+    assert torch.equal(out, evaluated)
     assert runner.wrapper.__class__.__name__ == "BatchPrefillWithRaggedKVCacheWrapper"
     assert out.shape == expected[0].shape
     active = torch.zeros(n, device="cuda", dtype=torch.bool)

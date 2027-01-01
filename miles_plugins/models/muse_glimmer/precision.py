@@ -427,6 +427,16 @@ class _PackedBatch:
         return self.factors[dim, base]
 
 
+def _offset_key(offsets):
+    if offsets is None:
+        return None
+    # NumPy and other writers can refill shared CPU storage without advancing
+    # the PyTorch version. Keep CUDA offsets on device on the per-layer fast path.
+    if offsets.device.type == "cpu":
+        return id(offsets), tuple(_boundaries(offsets))
+    return id(offsets), offsets._version
+
+
 class _PackedPositions:
     """Share one layout between layers while the caller's offset tensors remain unchanged."""
 
@@ -442,7 +452,10 @@ class _PackedPositions:
                 tokens,
                 packed.total_tokens,
                 device,
-                tuple((id(x), x._version) if x is not None else None for x in offsets),
+                # Even ordinary input descriptors can generate inference-only
+                # gather indices and RoPE factors that backward cannot save.
+                torch.is_inference_mode_enabled(),
+                tuple(_offset_key(x) for x in offsets),
             )
             if tracked
             else None
@@ -459,7 +472,7 @@ class _FullAttention:
 
     def __init__(self, softmax_scale):
         self.softmax_scale = softmax_scale
-        self.device = self.wrapper = self.planned = None
+        self.device = self.inference = self.wrapper = self.planned = None
 
     def _new_wrapper(self, device):
         from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
@@ -468,9 +481,12 @@ class _FullAttention:
         return BatchPrefillWithRaggedKVCacheWrapper(workspace, "NHD", batch_invariant=True)
 
     def __call__(self, batch, query, key, value):
-        if self.device != query.device:
+        # plan() reuses mutable workspace. An inference allocation cannot be
+        # updated in place after leaving inference mode.
+        inference = torch.is_inference_mode_enabled()
+        if self.device != query.device or self.inference != inference:
             self.wrapper = self._new_wrapper(query.device)
-            self.device, self.planned = query.device, None
+            self.device, self.inference, self.planned = query.device, inference, None
         signature = (
             batch,
             query.shape,
