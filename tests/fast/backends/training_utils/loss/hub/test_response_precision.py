@@ -65,11 +65,13 @@ class TestRolloutLogSoftmax:
         torch.manual_seed(0)
         logits = (3 * torch.randn(9, 202048, device="cuda")).requires_grad_()
         weight = torch.randn_like(logits)
-        log_probs = _true_on_policy_log_softmax(logits)
+        log_probs = _true_on_policy_log_softmax(logits, glimmer_logprobs=True)
         (grad,) = torch.autograd.grad((log_probs * weight).sum(), logits)
         want = torch.log_softmax(logits.detach().double().requires_grad_(), dim=-1)
         torch.testing.assert_close(log_probs.double(), want, rtol=1e-6, atol=1e-5)
         expected = weight.double() - want.exp() * weight.double().sum(-1, keepdim=True)
         torch.testing.assert_close(grad.double(), expected, rtol=1e-5, atol=1e-5)
-        alone = torch.cat([_true_on_policy_log_softmax(row[None].clone()) for row in logits.detach().flip(0)])
+        alone = torch.cat(
+            [_true_on_policy_log_softmax(row[None].clone(), glimmer_logprobs=True) for row in logits.detach().flip(0)]
+        )
         assert torch.equal(alone.flip(0), log_probs)
