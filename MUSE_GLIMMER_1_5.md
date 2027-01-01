@@ -38,6 +38,8 @@ The trainer replays the sampled tokens. Its FP32 log-probabilities over the full
 | BF16 trainer on the same rollout (control) | | Max KL 0.0997 | Max KL 0.0039 |
 | Trainer at TP 2, 4 and 8 | KL 0 on an earlier commit, before the global layers moved to FlashInfer | Not supported | Not supported |
 | Backward pass | Finite gradients | Finite gradients for every trainable weight | Finite gradients for every trainable weight |
+| One optimizer step on all weights, weight sync into the running server, then 48 new samples of 64 tokens | 0 of 3,072 log-probabilities differ | 0 of 3,072 differ | 0 of 3,072 differ, with FP8 KV |
+| The same 48 samples, trainer with the weights from before the step (control) | 3,069 of 3,072 differ | 3,072 of 3,072 differ | 3,070 of 3,072 differ |
 | Decoder LoRA | Supported. KL was last checked before the global layers moved to FlashInfer | Not supported | Not supported |
 
 SGLang and Miles call the same FlashInfer GEMMs and attention. A KL of 0 therefore validates packing, scales and model code, but it is not an independent check of those kernels.
@@ -59,7 +61,7 @@ Rollout throughput alone is 94.2% of default. These are short prompts, so the sp
 - **Learning:** over 100 updates on two repeated tasks, successes per ten updates rose from 21 to 135 of 160 with frozen vision and from 18 to 134 of 160 with trainable vision.
 - **Generalization:** not shown. On 128 held-out rule tasks the base model solved 0, the frozen-vision run 2 and the trainable-vision run 3.
 
-This was a small functional test. Each task is two saved screenshots, and each action is one token that picks a numbered button, so the gain only shows that the model learned four fixed answers. The tasks and their training loop are not part of this branch. No training run has used `nvfp4` or `mxfp8` yet.
+This was a small functional test. Each task is two saved screenshots, and each action is one token that picks a numbered button, so the gain only shows that the model learned four fixed answers. The tasks and their training loop are not part of this branch. `nvfp4` and `mxfp8` have only run the single optimizer step in the table above.
 
 ## 1. Environment
 
@@ -243,8 +245,8 @@ Add these to a normal Miles launch. LoRA targets are described in `docs/advanced
 ## Limits
 
 - `nvfp4` and `mxfp8` run at TP 1 without LoRA. `install_precision` raises an error otherwise, and Miles has no command-line flag for it yet.
-- An optimizer step followed by a weight sync to SGLang is untested for `nvfp4` and `mxfp8`.
-- The global layers use FlashInfer's kernel in the forward pass and FlashAttention-4 in the backward pass. No optimizer step has been run with that split yet. The step times and training checks above used FlashAttention-4 for both.
+- The optimizer-step check is one AdamW step at a learning rate of 1e-5 on 24 sampled actions with synthetic rewards, on 1 GPU, with weights synced through disk. It covers the update path, not learning.
+- The global layers use FlashInfer's kernel in the forward pass and FlashAttention-4 in the backward pass. The optimizer-step check above uses that split. The step times and the BF16 training checks used FlashAttention-4 for both.
 - The rollout attention forward does not support context parallelism.
 - A rollout with a quantized KV cache needs `--kv-cache-dtype-skip-layers sliding_window`. The trainer does not match FP8 KV on the sliding-window layers.
 - One host only.
