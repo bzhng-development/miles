@@ -80,7 +80,8 @@ class _TrainerAttention:
             .train()
         )
 
-    def forward(self, q, k, v, *, packed_seq_params):
+    def forward(self, q, k, v, attention_mask, *, attn_mask_type, attention_bias, packed_seq_params):
+        assert attention_mask is attention_bias is None
         p = packed_seq_params
         return self.attention(
             q,
@@ -120,6 +121,7 @@ def test_independent_gqa_reference():
 @pytest.mark.parametrize("dtype", ["auto", "fp4_e4m3_block16", "fp8_e4m3"])
 @pytest.mark.parametrize("lengths,padded", [((1, 3, 7), (3, 5, 8)), ((17, 129), (32, 160))])
 def test_flashinfer_forward_fa4_backward(dtype, lengths, padded):
+    from megatron.core.transformer.enums import AttnMaskType
     from transformer_engine.pytorch.attention.dot_product_attention import backends
 
     n = sum(padded)
@@ -139,7 +141,7 @@ def test_flashinfer_forward_fa4_backward(dtype, lengths, padded):
     runner = _FullAttention(_SCALE)
     cache = _PackedPositions()
     run = _rollout_attention_forward(_TrainerAttention(), cache, lambda q, k, batch: (q, k), dtype, runner)
-    out = run(*inputs, packed_seq_params=meta)
+    out = run(*inputs, None, attn_mask_type=AttnMaskType.causal, packed_seq_params=meta)
     assert runner.wrapper.__class__.__name__ == "BatchPrefillWithRaggedKVCacheWrapper"
     assert out.shape == expected[0].shape
     active = torch.zeros(n, device="cuda", dtype=torch.bool)
@@ -153,7 +155,7 @@ def test_flashinfer_forward_fa4_backward(dtype, lengths, padded):
         for x in other:
             x[~isolated] = 0
         with patch.object(runner.wrapper, "plan", wraps=runner.wrapper.plan) as planner:
-            altered = run(*other, packed_seq_params=meta)
+            altered = run(*other, None, attn_mask_type=AttnMaskType.padding_causal, packed_seq_params=meta)
             assert not planner.called
         assert torch.equal(out[isolated], altered[isolated])
     # Deliberately refill both boundary arrays before backward. Query gradients must use the old ones.

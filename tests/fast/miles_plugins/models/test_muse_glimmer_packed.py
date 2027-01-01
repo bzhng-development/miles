@@ -1,5 +1,6 @@
 """Packed Glimmer self-attention must never depend on other sequences or padding."""
 
+from enum import Enum
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,12 @@ from miles_plugins.models.muse_glimmer.precision import (
     _PackedPositions,
     _rollout_attention_forward,
 )
+
+
+class _Mask(Enum):
+    causal = 1
+    padding_causal = 2
+    no_mask = 3
 
 
 def _metadata(logical=(0, 2, 5), physical=(0, 4, 8)):
@@ -48,7 +55,8 @@ class _Recorder:
 
 
 class _LocalAttention:
-    def forward(self, q, k, v, *, packed_seq_params):
+    def forward(self, q, k, v, attention_mask, *, attn_mask_type, attention_bias, packed_seq_params):
+        assert attention_mask is attention_bias is None
         params = packed_seq_params
         assert params.cu_seqlens_q_padded is params.cu_seqlens_kv_padded is None
         assert params.cu_seqlens_host == tuple(params.cu_seqlens_q.tolist())
@@ -69,14 +77,14 @@ def test_pad_removal_isolation_and_snapshot_before_backward(full):
     packed = _metadata()
     v = torch.tensor([10.0, 14.0, 99.0, 99.0, 1.0, 3.0, 5.0, 99.0]).view(8, 1, 1).requires_grad_()
     q, k = [torch.zeros_like(v, requires_grad=True) for _ in range(2)]
-    out = run(q, k, v, packed_seq_params=packed)
+    out = run(q, k, v, None, attn_mask_type=_Mask.causal, packed_seq_params=packed)
     assert out.flatten().tolist() == [10, 12, 0, 0, 1, 2, 3, 0]
     assert positions.batch.positions.tolist() == [0, 1, 0, 1, 2]
     assert positions.batch.keep.tolist() == [0, 1, 4, 5, 6]
     changed = v.detach().clone()
     changed[:4] = 500
     changed[7] = -500
-    other = run(q, k, changed, packed_seq_params=packed)
+    other = run(q, k, changed, None, _Mask.padding_causal, None, packed)
     assert torch.equal(out[4:], other[4:])
     assert len(recorder.plans) == int(full)
     packed.cu_seqlens_q[1] = 3
@@ -155,3 +163,46 @@ def test_malformed_layout(field, bad):
     setattr(meta, field, torch.tensor(bad))
     with pytest.raises(ValueError):
         _PackedPositions()(meta, 8, torch.device("cpu"))
+
+
+def test_storage_extent_is_checked_even_when_offsets_are_reused():
+    packed = _metadata()
+    packed.total_tokens = 10
+    positions = _PackedPositions()
+    device = torch.device("cpu")
+    batch = positions(packed, 10, device)
+    packed.total_tokens = None
+    with pytest.raises(ValueError, match="Trailing"):
+        positions(packed, 10, device)
+    packed.total_tokens = 8
+    with pytest.raises(ValueError, match="storage"):
+        positions(packed, 10, device)
+    packed.total_tokens = 10
+    assert positions(packed, 10, device) is batch
+    with pytest.raises(ValueError, match="storage"):
+        positions(packed, 8, device)
+
+
+@pytest.mark.parametrize("kind", ["mask", "bias", "noncausal", "positional", "missing_q"])
+def test_rollout_never_ignores_a_mask_or_bias(kind):
+    recorder = _Recorder()
+    plan = _FullAttention(1.0)
+    plan._new_wrapper = lambda device: recorder
+    run = _rollout_attention_forward(_LocalAttention(), _PackedPositions(), _identity, "auto", plan)
+    x = torch.ones((8, 2, 4))
+    packed = _metadata()
+    args, kwargs = (), {}
+    if kind == "mask":
+        kwargs["attention_mask"] = torch.ones((8, 8), dtype=torch.bool)
+    elif kind == "bias":
+        kwargs["attention_bias"] = torch.ones((8, 8))
+    elif kind == "noncausal":
+        kwargs["attn_mask_type"] = _Mask.no_mask
+    elif kind == "positional":
+        args = (None, None, torch.ones((8, 8)))
+    else:
+        packed.cu_seqlens_q = None
+
+    with pytest.raises(ValueError, match="causal|mask|bias|boundaries"):
+        run(x, x, x, *args, packed_seq_params=packed, **kwargs)
+    assert not recorder.plans

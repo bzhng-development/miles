@@ -1,6 +1,7 @@
 """Glimmer 1.5 packed activation and KV reference for trainer and conversion checks."""
 
 import copy
+from enum import Enum
 
 import torch
 import torch.distributed as dist
@@ -355,7 +356,7 @@ class _InRolloutKernel(torch.nn.Identity):
 
 
 def _boundaries(offsets):
-    if offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64):
+    if not isinstance(offsets, torch.Tensor) or offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64):
         raise ValueError("Glimmer packed boundaries must be an integer vector")
     values = offsets.tolist()
     if not values or values[0] != 0 or any(a > b for a, b in zip(values[:-1], values[1:], strict=True)):
@@ -376,7 +377,7 @@ class _PackedBatch:
         physical = _boundaries(padded) if padded is not None else logical
         if kp is not None and kp is not padded and _boundaries(kp) != physical:
             raise ValueError("Glimmer self-attention requires matching Q and KV padding")
-        if len(physical) != len(logical) or physical[-1] > tokens:
+        if len(physical) != len(logical) or physical[-1] > tokens or packed.total_tokens not in (None, tokens):
             raise ValueError("Packed boundaries do not match the Glimmer QKV storage")
         if physical[-1] < tokens and packed.total_tokens != tokens:
             raise ValueError("Trailing tokens must be accounted for by the packed layout")
@@ -433,9 +434,14 @@ class _PackedPositions:
     def __call__(self, packed, tokens, device):
         offsets = (packed.cu_seqlens_q, packed.cu_seqlens_kv, packed.cu_seqlens_q_padded, packed.cu_seqlens_kv_padded)
         # Inference tensors have no version counters, so never cache by their identity.
-        tracked = all(x is None or not x.is_inference() for x in offsets)
+        tracked = all(x is None or (isinstance(x, torch.Tensor) and not x.is_inference()) for x in offsets)
         key = (
-            (tokens, device, tuple((id(x), x._version) if x is not None else None for x in offsets))
+            (
+                tokens,
+                packed.total_tokens,
+                device,
+                tuple((id(x), x._version) if x is not None else None for x in offsets),
+            )
             if tracked
             else None
         )
@@ -513,7 +519,25 @@ def _rollout_attention_forward(attention, positions, norm_rope, kv_cache_dtype, 
     # Reinstalling a KV recipe must replace the previous wrapper.
     forward = type(attention).forward.__get__(attention)
 
-    def attend_normalized(query, key, value, *args, packed_seq_params=None, **kwargs):
+    def attend_normalized(
+        query,
+        key,
+        value,
+        attention_mask=None,
+        attn_mask_type=None,
+        attention_bias=None,
+        packed_seq_params=None,
+        **kwargs,
+    ):
+        # FlashInfer always uses causal segments. Extra masks would apply only during the FA4 backward.
+        # Sliding-window attention also receives compacted rows, so a raw storage mask cannot be forwarded.
+        if attention_mask is not None or attention_bias is not None:
+            raise ValueError("Glimmer packed attention does not support a separate mask or bias")
+        if attn_mask_type is not None and (
+            not isinstance(attn_mask_type, Enum)
+            or attn_mask_type.name not in ("causal", "padding_causal", "causal_bottom_right")
+        ):
+            raise ValueError("Glimmer rollout attention requires causal self-attention")
         if packed_seq_params is None or packed_seq_params.qkv_format != "thd" or query.ndim != 3:
             raise NotImplementedError("Glimmer rollout attention needs packed THD batches")
         if key.shape != value.shape or key.ndim != 3 or query.size(0) != key.size(0) or query.size(2) != key.size(2):
@@ -526,7 +550,16 @@ def _rollout_attention_forward(attention, positions, norm_rope, kv_cache_dtype, 
             return batch.restore((query + key.sum() + value.sum()).flatten(1))
 
         def attend(q, k, v):
-            return forward(q, k, v, *args, packed_seq_params=batch.params, **kwargs)
+            return forward(
+                q,
+                k,
+                v,
+                attention_mask,
+                attn_mask_type=attn_mask_type,
+                attention_bias=attention_bias,
+                packed_seq_params=batch.params,
+                **kwargs,
+            )
 
         query, key = norm_rope(query, key, batch)
         if full_attention is None:
