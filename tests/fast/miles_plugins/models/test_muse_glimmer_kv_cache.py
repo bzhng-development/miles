@@ -38,9 +38,10 @@ def test_gradients_pass_straight_through(dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the rollout kernel needs a GPU")
 @pytest.mark.parametrize("rotate", [True, False])
-def test_norm_rope_matches_its_formula_and_gradient(rotate):
+@pytest.mark.parametrize("last_position", [8191, 131071])
+def test_norm_rope_matches_its_formula_and_gradient(rotate, last_position):
     torch.manual_seed(0)
-    positions = torch.tensor([0, 1, 2047, 8191], dtype=torch.int32, device="cuda")
+    positions = torch.tensor([0, 1, 2047, last_position], dtype=torch.int32, device="cuda")
     qk = [torch.randn(4, heads, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for heads in (32, 2)]
     grads = [torch.randn_like(x) for x in qk]
 
