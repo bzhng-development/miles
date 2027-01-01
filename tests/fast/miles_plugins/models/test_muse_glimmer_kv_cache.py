@@ -1,9 +1,11 @@
 """Trainer K and V take the values the rollout reads back from its KV cache."""
 
+import cmath
+
 import pytest
 import torch
 
-from miles_plugins.models.muse_glimmer.precision import _NormRope, _rotary_factors, kv_for_attention
+from miles_plugins.models.muse_glimmer.precision import _NormRope, kv_for_attention
 
 # A maximum of 6 gives an NVFP4 block scale of 1, so the E2M1 grid is visible.
 _BLOCK = [6.0, 5.0, 3.5, 3.0, 2.5, 1.75, 1.25, 0.75, 0.25, -0.25, -0.5, -1.5, -2.5, -5.5, -6.0, 0.0]
@@ -36,30 +38,56 @@ def test_gradients_pass_straight_through(dtype):
     assert torch.equal(x.grad, torch.ones_like(x))
 
 
+def _rotation(positions, *, base=500_000.0):
+    # Independent scalar angles and complex arithmetic. Never call the forward or backward helper here.
+    return torch.tensor(
+        [[cmath.rect(1.0, p / base ** (j / 64)) for j in range(64)] for p in positions],
+        dtype=torch.complex128,
+    )[:, None, :]
+
+
+def _reference(x, rotation):
+    unit = x / torch.sqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+    if rotation is None:
+        return unit
+    pair = torch.complex(*unit.chunk(2, dim=-1)) * rotation
+    return torch.cat((pair.real, pair.imag), dim=-1)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the rollout kernel needs a GPU")
 @pytest.mark.parametrize("rotate", [True, False])
-@pytest.mark.parametrize("last_position", [8191, 131071])
-def test_norm_rope_matches_its_formula_and_gradient(rotate, last_position):
+@pytest.mark.parametrize("ids", [[0, 1, 2047, 8191], [0, 1, 2047, 131071], [0, 1, 0, 65535, 1048575, 0]])
+def test_norm_rope_matches_its_formula_and_gradient(rotate, ids):
     torch.manual_seed(0)
-    positions = torch.tensor([0, 1, 2047, last_position], dtype=torch.int32, device="cuda")
+    positions = torch.tensor(ids, dtype=torch.int32, device="cuda")
+    qk = [
+        torch.randn(len(ids), heads, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for heads in (32, 2)
+    ]
+    grads = [torch.randn_like(x) for x in qk]
+    got = _NormRope.apply(*qk, positions, 1e-5, 500_000.0, rotate)
+    rotation = _rotation(ids) if rotate else None
+    _check_forward_and_backward(qk, grads, got, rotation)
+
+
+def _check_forward_and_backward(qk, grads, got, rotation):
+    reference = [x.detach().cpu().double().requires_grad_() for x in qk]
+    want = [_reference(x, rotation) for x in reference]
+    for x, y in zip(got, want, strict=True):
+        torch.testing.assert_close(x.cpu().double(), y, rtol=2**-7, atol=2**-5)
+    torch.autograd.backward(got, grads)
+    torch.autograd.backward(want, [g.cpu().double() for g in grads])
+    for x, y in zip(qk, reference, strict=True):
+        torch.testing.assert_close(x.grad.cpu().double(), y.grad, rtol=2**-7, atol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the rollout kernel needs a GPU")
+def test_norm_rope_uses_supplied_rotation_in_both_directions():
+    # Deliberately pass factors for different positions. Recomputing angles in backward must fail.
+    torch.manual_seed(1)
+    rotation = _rotation([131071, 8191, 0, 1])
+    table = torch.cat((rotation.real, rotation.imag), dim=-1).squeeze(1).float().cuda()
+    positions = torch.arange(4, dtype=torch.int32, device="cuda")
     qk = [torch.randn(4, heads, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for heads in (32, 2)]
     grads = [torch.randn_like(x) for x in qk]
-
-    def formula(x):
-        x = x * (x.square().mean(-1, keepdim=True) + 1e-5).rsqrt()
-        if not rotate:
-            return x
-        cos, sin = _rotary_factors(positions, 128, 500_000.0)
-        a, b = x.chunk(2, dim=-1)
-        return torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1)
-
-    got = _NormRope.apply(*qk, positions, 1e-5, 500_000.0, rotate)
-    reference = [x.detach().float().requires_grad_() for x in qk]
-    want = [formula(x) for x in reference]
-    for x, y in zip(got, want, strict=True):
-        # The kernel rounds to BF16 and computes its FP32 angles slightly differently from torch.
-        torch.testing.assert_close(x.float(), y, rtol=2**-7, atol=2**-5)
-    torch.autograd.backward(got, grads)
-    torch.autograd.backward(want, [g.float() for g in grads])
-    for x, y in zip(qk, reference, strict=True):
-        torch.testing.assert_close(x.grad.float(), y.grad, rtol=2**-7, atol=1e-6)
+    got = _NormRope.apply(*qk, positions, 1e-5, 500_000.0, True, table)
+    _check_forward_and_backward(qk, grads, got, rotation)

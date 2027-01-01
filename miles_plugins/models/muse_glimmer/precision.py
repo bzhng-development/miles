@@ -277,45 +277,43 @@ def _embedding_forward(module):
     return forward
 
 
-def _rotary_factors(positions, dim, base):
-    frequency = 1.0 / base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=positions.device) / dim)
-    phase = torch.outer(positions.float(), frequency).unsqueeze(1)
-    return phase.cos(), phase.sin()
-
-
 class _NormRope(torch.autograd.Function):
-    """SGLang's fused Q/K RMSNorm and RoPE kernel, which the rollout also runs, with the exact gradient."""
+    """Treat the BF16 output cast as straight through and differentiate the rotation used in forward."""
 
     @staticmethod
-    def forward(ctx, query, key, positions, eps, base, rotate):
-        from sglang.kernels.ops.attention.fused_qknorm_rope import fused_qk_norm_rope
+    def forward(ctx, query, key, positions, eps, base, rotate, cos_sin=None):
+        from sglang.kernels.ops.attention.fused_qknorm_rope import fused_qk_norm_rope, neox_rope_factors
 
         heads, dim = query.size(1), query.size(2)
-        ctx.eps, ctx.base, ctx.rotate = eps, base, rotate
-        ctx.save_for_backward(query, key, positions)
+        if rotate and cos_sin is None:
+            cos_sin = neox_rope_factors(positions, dim, base)
+        if not rotate:
+            cos_sin = None
+        ctx.eps = eps
+        ctx.save_for_backward(query, key, cos_sin)
         # The kernel works in place and takes an affine norm. Glimmer's norms have no gain.
         out = torch.cat((query, key), dim=1)
         gain = out.new_ones(dim)
         # NeoX needs a rotated region, so layers without RoPE take the other variant with zero width.
         fused_qk_norm_rope(
             out.flatten(1), heads, key.size(1), 0, dim, eps, gain, gain, base, rotate, positions,
-            1.0, 0.0, 0.0, 1.0, rotary_dim=dim if rotate else 0,
+            1.0, 0.0, 0.0, 1.0, rotary_dim=dim if rotate else 0, cos_sin=cos_sin,
         )  # fmt: skip
         return out[:, :heads].contiguous(), out[:, heads:].contiguous()
 
     @staticmethod
     def backward(ctx, grad_query, grad_key):
-        query, key, positions = ctx.saved_tensors
+        query, key, cos_sin = ctx.saved_tensors
         x = torch.cat((query, key), dim=1).float()
         grad = torch.cat((grad_query, grad_key), dim=1).float()
-        if ctx.rotate:
-            cos, sin = _rotary_factors(positions, x.size(-1), ctx.base)
+        if cos_sin is not None:
+            cos, sin = cos_sin.unsqueeze(1).chunk(2, dim=-1)
             a, b = grad.chunk(2, dim=-1)
             grad = torch.cat((a * cos + b * sin, b * cos - a * sin), dim=-1)
         inverse = (x.square().mean(-1, keepdim=True) + ctx.eps).rsqrt()
         unit = x * inverse
         grad = (inverse * (grad - unit * (unit * grad).mean(-1, keepdim=True))).to(query.dtype)
-        return grad[:, : query.size(1)], grad[:, query.size(1) :], None, None, None, None
+        return grad[:, : query.size(1)], grad[:, query.size(1) :], None, None, None, None, None
 
 
 class _InRolloutKernel(torch.nn.Identity):
