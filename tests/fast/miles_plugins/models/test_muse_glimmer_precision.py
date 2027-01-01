@@ -1,9 +1,18 @@
 """Small CPU fixtures for the scaling rules in Glimmer's projection kernels."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from miles_plugins.models.muse_glimmer.precision import _scaled_linear, nvfp4_pack, nvfp4_unpack, shared_amax
+from miles_plugins.models.muse_glimmer.precision import (
+    _scaled_linear,
+    install_precision,
+    kv_for_attention,
+    nvfp4_pack,
+    nvfp4_unpack,
+    shared_amax,
+)
 
 
 def _bytes(x):
@@ -59,3 +68,56 @@ def test_empty_projection_has_zero_gradients(kind):
     y.sum().backward()
     assert x.grad.shape == x.shape
     assert torch.equal(weight.grad, torch.zeros_like(weight))
+
+
+def _tiny_model():
+    nn = torch.nn
+    model = nn.Module()
+    model.config = SimpleNamespace(tensor_model_parallel_size=1, batch_invariant_mode=True)
+    model.embedding = nn.Module()
+    model.embedding.word_embeddings = nn.Embedding(8, 32)
+    model.output_layer = nn.Linear(32, 8)
+    model.decoder = nn.Module()
+    model.decoder.layers = nn.ModuleList([nn.Module(), nn.Module()])
+    for layer in model.decoder.layers:
+        layer.self_attention = nn.Module()
+        layer.self_attention.linear_qkv = nn.Linear(32, 96)
+        layer.self_attention.linear_proj = nn.Linear(32, 32)
+        layer.mlp = nn.Module()
+        layer.mlp.linear_fc1 = nn.Linear(32, 64)
+        layer.mlp.linear_fc2 = nn.Linear(64, 32)
+    model.vision_tower = nn.Module()
+    model.vision_tower.layers = nn.ModuleList()
+    return model.bfloat16()
+
+
+@pytest.mark.parametrize("recipe", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("failure", ["adapter", "nested", "dtype"])
+def test_failed_recipe_leaves_all_projections_intact(recipe, failure):
+    model = _tiny_model()
+    last = model.decoder.layers[-1].mlp
+    if failure == "adapter":
+        last.lora_fc1_adapter = torch.nn.Linear(32, 4)
+    elif failure == "nested":
+        last.linear_fc2.lora_A = torch.nn.Parameter(torch.zeros(4, 64))
+    else:
+        last.linear_fc2.float()
+    original = [module.forward for module in model.modules()]
+    with pytest.raises(TypeError if failure == "dtype" else NotImplementedError):
+        install_precision(model, recipe)
+    assert [module.forward for module in model.modules()] == original
+
+
+def test_cannot_mix_recipes_or_silently_substitute_fp4():
+    model = _tiny_model()
+    counts = install_precision(model, "nvfp4")
+    assert counts == {"mx": 0, "nv": 4, "w4a16": 5, "embedding": 1}
+    with pytest.raises(ValueError, match="fresh BF16"):
+        install_precision(model, "mxfp8")
+    with pytest.raises(ValueError, match="KV cache dtype"):
+        kv_for_attention(torch.ones(1, 16), "unknown")
+    emb = model.embedding.word_embeddings
+    out = emb(torch.empty(2, 0, dtype=torch.int64))
+    assert out.shape == (2, 0, 32)
+    out.sum().backward()
+    assert emb.weight.grad is not None and not emb.weight.grad.any()

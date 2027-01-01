@@ -168,8 +168,10 @@ def kv_for_attention(x: torch.Tensor, kv_cache_dtype: str) -> torch.Tensor:
     stored = x.detach()
     if kv_cache_dtype == "fp8_e4m3":
         stored = stored.to(torch.float8_e4m3fn).to(x.dtype)
-    else:
+    elif kv_cache_dtype == "fp4_e4m3_block16":
         stored = _nvfp4_kv(stored)
+    else:
+        raise ValueError(f"Unknown Glimmer KV cache dtype {kv_cache_dtype!r}")
     return _StraightThrough.apply(x, stored) if x.requires_grad else stored
 
 
@@ -294,11 +296,13 @@ def _embedding_forward(module):
         weight = module.weight
         flat = ids.reshape(-1)
         rows = weight.index_select(0, flat)
+        if not flat.numel():
+            return rows.view(*ids.shape, weight.size(1))
         peak = shared_amax(weight.detach(), rowwise=False)
         # The secondary scale belongs to the full matrix. Every row packs independently after that.
         rounded = nvfp4_unpack(*nvfp4_pack(rows.detach().contiguous(), mode="weight", scale=peak))
         out = _StraightThrough.apply(rows, rounded) if rows.requires_grad else rounded
-        return out.view(*ids.shape, -1)
+        return out.view(*ids.shape, weight.size(1))
 
     return forward
 
@@ -598,32 +602,40 @@ def install_precision(model, recipe: str) -> dict[str, int]:
         raise NotImplementedError("Glimmer NVFP4 and MXFP8 need shared weight peaks above TP1")
     if not config.batch_invariant_mode:
         raise ValueError("Glimmer NVFP4 and MXFP8 require batch-invariant training")
+    if any(part.startswith("lora_") for name, _ in model.named_parameters() for part in name.split(".")):
+        raise NotImplementedError("Glimmer NVFP4 and MXFP8 do not cover trainer LoRA yet")
+    if vars(model).get("_glimmer_precision_recipe", recipe) != recipe:
+        raise ValueError("Use a fresh BF16 Glimmer model when changing precision recipes")
+
+    # Stage all replacements. A late error must not leave the trainer partially converted.
+    updates = []
     counts = {"mx": 0, "nv": 0, "w4a16": 0, "embedding": 0}
     attention, mlp = ("mx", "mx") if recipe == "mxfp8" else ("w4a16", "nv")
 
-    def replace(module, kind, build):
+    def replace(module, kind, forward, attribute="forward"):
         if module.weight.dtype != torch.bfloat16:
             raise TypeError(f"Expected BF16 Glimmer weights, got {module.weight.dtype}")
-        module.forward = build(module, kind)
+        updates.append((module, attribute, forward))
         counts[kind] += 1
 
     for layer in model.decoder.layers:
-        for host in (layer.self_attention, layer.mlp):
-            if any(name.startswith("lora_") for name, _ in host.named_children()):
-                raise NotImplementedError("Glimmer NVFP4 and MXFP8 do not cover trainer LoRA yet")
-        replace(layer.self_attention.linear_qkv, attention, _projection_forward)
-        replace(layer.self_attention.linear_proj, attention, _projection_forward)
-        replace(layer.mlp.linear_fc1, mlp, _projection_forward)
-        replace(layer.mlp.linear_fc2, mlp, _projection_forward)
+        attn = layer.self_attention
+        for module in (attn.linear_qkv, attn.linear_proj):
+            replace(module, attention, _projection_forward(module, attention))
+        for module in (layer.mlp.linear_fc1, layer.mlp.linear_fc2):
+            replace(module, mlp, _projection_forward(module, mlp))
     if recipe == "nvfp4":
         embedding = model.embedding.word_embeddings
-        embedding.forward = _embedding_forward(embedding)
-        counts["embedding"] = 1
+        replace(embedding, "embedding", _embedding_forward(embedding))
         head = model.output_layer
-        head._forward_impl = _output_forward(head, "w4a16")
-        counts["w4a16"] += 1
+        replace(head, "w4a16", _output_forward(head, "w4a16"), "_forward_impl")
     for layer in model.vision_tower.layers:
         for module in (layer.attn.q_proj, layer.attn.k_proj, layer.attn.v_proj, layer.attn.proj, layer.mlp.fc2):
-            replace(module, "mx", _vision_forward)
-        replace(layer.mlp.fc1, "w4a16" if recipe == "nvfp4" else "mx", _vision_forward)
+            replace(module, "mx", _vision_forward(module, "mx"))
+        kind = "w4a16" if recipe == "nvfp4" else "mx"
+        replace(layer.mlp.fc1, kind, _vision_forward(layer.mlp.fc1, kind))
+
+    for module, attribute, forward in updates:
+        setattr(module, attribute, forward)
+    model._glimmer_precision_recipe = recipe
     return counts
