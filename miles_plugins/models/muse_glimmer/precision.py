@@ -9,6 +9,32 @@ _NVFP4_MAX = 448.0 * 6.0
 _FP32_MAX = torch.finfo(torch.float32).max
 
 
+class _RolloutLogSoftmax(torch.autograd.Function):
+    """FlashInfer's batch-invariant log-softmax, which the SGLang rollout also runs, with the usual log-softmax derivative."""
+
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor) -> torch.Tensor:
+        # Only the Glimmer rollout contract requires the FlashInfer fork.
+        try:
+            from flashinfer.sampling import log_softmax
+        except (ImportError, OSError) as exc:
+            raise RuntimeError("Glimmer FP32 replay needs FlashInfer with batch-invariant log_softmax") from exc
+
+        log_probs = log_softmax(logits.contiguous(), batch_invariant=True)
+        ctx.save_for_backward(log_probs)
+        return log_probs
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        (log_probs,) = ctx.saved_tensors
+        return grad - log_probs.exp() * grad.sum(dim=-1, keepdim=True)
+
+
+def glimmer_log_softmax(logits: torch.Tensor) -> torch.Tensor:
+    """Match the FP32 CUDA kernel used to sample Glimmer rollouts."""
+    return _RolloutLogSoftmax.apply(logits)
+
+
 def shared_amax(x: torch.Tensor, *, rowwise: bool, process_group=None) -> torch.Tensor:
     """Reduce across the K partitions only. Replicated rows need no collective."""
     if x.ndim != 2 or x.size(1) == 0 or x.dtype != torch.bfloat16:

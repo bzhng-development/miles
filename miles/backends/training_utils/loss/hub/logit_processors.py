@@ -23,6 +23,7 @@ from miles.backends.training_utils.loss.hub.score_centering import selected_log_
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import RolloutBatch
+from miles_plugins.models.muse_glimmer import MODEL_PROVIDER as GLIMMER_PROVIDER
 
 # [4096, V / TP] bf16 logits: 0.5 GiB at a 128K vocabulary over TP 2
 DEFAULT_LM_HEAD_TILE_ROWS = 4096
@@ -273,6 +274,17 @@ def get_log_probs_and_entropy(
     return res
 
 
+def _glimmer_logprobs(args: Namespace) -> bool:
+    """Select the same opt-in for both the policy loss and the candidate check."""
+    return (
+        args.true_on_policy_mode
+        and args.true_on_policy_fp32_logprobs
+        and args.train_backend == "megatron"
+        and (provider := args.custom_model_provider_path) is not None
+        and provider.path == GLIMMER_PROVIDER
+    )
+
+
 def get_rollout_topk_mismatch(
     logits: torch.Tensor, *, args: Namespace, batch: RolloutBatch
 ) -> dict[str, list[torch.Tensor]]:
@@ -323,6 +335,7 @@ def get_rollout_topk_mismatch(
                 tp_group=parallel_state.tp.group,
                 vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
                 sampling_mask=None if sampling_mask is None else sampling_mask[part],
+                glimmer_logprobs=_glimmer_logprobs(args),
             )
             abs_diffs.append(abs_diff)
             set_mismatches.append(set_mismatch)
@@ -350,9 +363,12 @@ def _rollout_topk_mismatch_rows(
     tp_group: dist.ProcessGroup | None,
     vocab_size: int | None,
     sampling_mask: torch.Tensor | None,
+    glimmer_logprobs: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-row ``(abs_diff, set_mismatch)`` of rollout candidates against the trainer; see get_rollout_topk_mismatch."""
-    trainer = true_on_policy_full_log_probs(logits, tp_group, vocab_size=vocab_size, sampling_mask=sampling_mask)
+    trainer = true_on_policy_full_log_probs(
+        logits, tp_group, vocab_size=vocab_size, sampling_mask=sampling_mask, glimmer_logprobs=glimmer_logprobs
+    )
     candidates = trainer.gather(-1, ids.clamp_min(0)).float()
     # equal infinities (a candidate outside the support) are a match, not a NaN
     diff = torch.where(candidates == rollout, 0.0, (candidates - rollout).abs())
@@ -419,6 +435,7 @@ def _torch_log_probs_and_entropy(
                 entropy_requires_grad=entropy_requires_grad,
                 chunk_size=args.log_probs_chunk_size,
                 true_on_policy=args.true_on_policy_mode,
+                glimmer_logprobs=_glimmer_logprobs(args),
                 vocab_size=args.backend.vocab_size if args.train_backend == "megatron" else None,
                 sampling_mask=sampling_mask,
                 temperature=1.0 if args.true_on_policy_mode else args.rollout_temperature,
